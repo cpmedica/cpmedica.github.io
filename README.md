@@ -1,7 +1,8 @@
-# Control y Planificación Médica · versión web
+# Control y Planificación Médica · app instalable
 
-Programa mensual de turnos de cada Departamento CR, Servicio y Unidad (Hospital San Juan de Dios de Curicó), con el perfil maestro UGLM.
+Esta página abre la aplicación web de Apps Script en un marco (modo integrado) o directamente (modo directo, en iPhone/Safari).
 
-- Se genera con `web-src/build_web_cp.js` desde el proyecto Apps Script «Control y Planificación Médica» (carpeta `portal-src`).
-- `config.js` tiene la URL de la implementación «API web» de ese proyecto (Ejecutar como: Yo · Cualquier persona).
-- Los datos viven en las planillas de la carpeta «Unidad Gestión Ley Médica» (las mismas que usa UGLM); nada se guarda en el equipo.
+- **Cada nueva versión publicada en Apps Script (.gs o .html) se ve aquí sin cambiar este repositorio.**
+- `config.js` tiene la dirección /exec de la implementación principal.
+- Los datos viven en las planillas de la carpeta «Unidad Gestión Ley Médica».
+- Se genera con `web-src/build_app_marco.py`.
