@@ -1,0 +1,1238 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <base target="_top">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#005E83">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" type="image/png" href="icons/favicon-64.png">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="CP Médica">
+  <!-- versión web: dirección de la API de Apps Script -->
+  <script src="config.js?v=202612041246"></script>
+  <title>Control y Planificación Médica</title>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+  <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11.10.1/dist/sweetalert2.all.min.js"></script>
+  <script>
+
+    /* =====================================================================
+     * UGLM: utilidades compartidas por todos los módulos
+     * ===================================================================== */
+    window.UGLM = (function () {
+      const CLAVE_TOKEN = 'cpm_token';
+      let token = leerToken();
+      let usuario = null;
+      const inicializadores = {};
+
+      function leerToken() { try { return sessionStorage.getItem(CLAVE_TOKEN) || ''; } catch (e) { return ''; } }
+      function guardarToken(t) { token = t || ''; try { t ? sessionStorage.setItem(CLAVE_TOKEN, t) : sessionStorage.removeItem(CLAVE_TOKEN); } catch (e) {} }
+
+      /**
+       * Llama a una acción del servidor. Devuelve una Promise con los datos o
+       * rechaza con Error(mensaje). Si la sesión expiró, vuelve al login.
+       */
+      // Versión web (GitHub Pages): window.UGLM_WEB.api = URL /exec de la implementación «API». Si no existe, se usa google.script.run.
+      const WEB = window.UGLM_WEB && window.UGLM_WEB.api ? window.UGLM_WEB : null;
+      let enCurso = 0;
+      function barraCarga(d) {
+        enCurso = Math.max(0, enCurso + d);
+        let b = document.getElementById('uglmCarga');
+        if (!b) { b = document.createElement('div'); b.id = 'uglmCarga'; b.setAttribute('aria-hidden', 'true'); document.body.appendChild(b); }
+        b.classList.toggle('on', enCurso > 0);
+      }
+      function apiWeb(accion, args) {
+        barraCarga(1);
+        const ctrl = window.AbortController ? new AbortController() : null;
+        const t = setTimeout(function () { if (ctrl) ctrl.abort(); }, 330000);   // Apps Script corta a los 6 min
+        return fetch(WEB.api, { method: 'POST', redirect: 'follow', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({ token: token, accion: accion, args: args || {} }), signal: ctrl ? ctrl.signal : undefined })
+          .then(function (res) {
+            if (!res.ok) throw new Error('El servidor respondió ' + res.status + '.');
+            return res.text();
+          })
+          .then(function (txt) {
+            let r; try { r = JSON.parse(txt); } catch (e) { throw new Error(/<html/i.test(txt) ? 'La API no respondió JSON: revise que la implementación «API» esté publicada con acceso «Cualquier persona».' : 'Respuesta no válida del servidor.'); }
+            if (r && r.ok) return r.data;
+            if (r && r.sesionExpirada && accion !== 'auth.sesion') App.sesionExpirada(r.error);
+            throw new Error((r && r.error) || 'Respuesta vacía del servidor.');
+          }, function (e) {
+            if (e && e.name === 'AbortError') throw new Error('El servidor tardó demasiado en responder. Intente de nuevo.');
+            if (e instanceof Error && /servidor|API|Respuesta/.test(e.message)) throw e;
+            throw new Error(navigator.onLine === false ? 'Sin conexión a internet.' : 'Error de comunicación con el servidor: ' + (e && e.message || e));
+          })
+          .finally(function () { clearTimeout(t); barraCarga(-1); });
+      }
+      function api(accion, args) {
+        if (WEB) return apiWeb(accion, args);
+        return new Promise(function (resolve, reject) {
+          google.script.run
+            .withSuccessHandler(function (r) {
+              if (r && r.ok) return resolve(r.data);
+              if (r && r.sesionExpirada && accion !== 'auth.sesion') App.sesionExpirada(r.error);
+              reject(new Error((r && r.error) || 'Respuesta vacía del servidor.'));
+            })
+            .withFailureHandler(function (e) { reject(new Error('Error de comunicación: ' + (e && e.message || e))); })
+            .api(token, accion, args || {});
+        });
+      }
+
+      function esc(v) {
+        return String(v === undefined || v === null ? '' : v)
+          .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+      }
+
+      function toast(mensaje, tipo) {
+        Swal.fire({ toast: true, position: 'top-end', icon: tipo || 'success', title: mensaje,
+                    showConfirmButton: false, timer: 2500, timerProgressBar: true });
+      }
+      function error(mensaje) { Swal.fire('Error', String(mensaje && mensaje.message || mensaje), 'error'); }
+      function aviso(mensaje) { Swal.fire('Atención', mensaje, 'warning'); }
+      function confirmar(mensaje) {
+        return Swal.fire({ title: '¿Confirmar?', text: mensaje, icon: 'question', showCancelButton: true,
+                           confirmButtonText: 'Sí, continuar', cancelButtonText: 'Cancelar' })
+          .then(function (r) { return r.isConfirmed; });
+      }
+      function cargando(titulo) { Swal.fire({ title: titulo || 'Procesando...', allowOutsideClick: false, didOpen: function () { Swal.showLoading(); } }); }
+      function cerrarCargando() { Swal.close(); }
+
+      /** Descarga o abre un PDF recibido en base64. */
+      function abrirPdf(base64, nombre) {
+        const bytes = Uint8Array.from(atob(base64), function (c) { return c.charCodeAt(0); });
+        const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+        const a = document.createElement('a');
+        a.href = url; a.download = nombre || 'reporte.pdf'; a.target = '_blank';
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
+      }
+
+      /** Los módulos registran aquí la función que se ejecuta al abrirlos. */
+      function registrarModulo(id, init) { inicializadores[id] = init; }
+      function inicializador(id) { return inicializadores[id]; }
+      // «⟳ Actualizar»: un módulo puede registrar su propia forma de refrescar (por ejemplo, preguntar si hay cambios sin guardar)
+      const actualizadores = {};
+      function registrarActualizar(id, fn) { actualizadores[id] = fn; }
+      function actualizador(id) { return actualizadores[id] || inicializadores[id]; }
+
+      return {
+        api: api, esc: esc, toast: toast, error: error, aviso: aviso, confirmar: confirmar,
+        cargando: cargando, cerrarCargando: cerrarCargando, abrirPdf: abrirPdf,
+        registrarModulo: registrarModulo, inicializador: inicializador, registrarActualizar: registrarActualizar, actualizador: actualizador,
+        get token() { return token; }, setToken: guardarToken, web: !!WEB,
+        get usuario() { return usuario; }, setUsuario: function (u) { usuario = u; }
+      };
+    })();
+  </script>
+  <style>
+    :root {
+      --bg-primary: #F4F6F8;
+      --sidebar-bg: #1E293B;
+      --sidebar-hover: #334155;
+      --primary: #0F4C81;
+      --primary-hover: #0B3C66;
+      --success: #2E7D32;
+      --success-light: #E8F5E9;
+      --danger: #D32F2F;
+      --text-main: #1E293B;
+      --text-muted: #64748B;
+      --border: #E2E8F0;
+      --white: #FFFFFF;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Inter', sans-serif; }
+    body { background-color: var(--bg-primary); color: var(--text-main); height: 100vh; overflow: hidden; }
+    .hidden { display: none !important; }
+
+    /* ---------- LOGIN Y MODAL ---------- */
+    .login-container {
+      display: flex; justify-content: center; align-items: center; height: 100vh; gap: 28px; flex-wrap: wrap; overflow: auto; padding: 20px;
+      background: linear-gradient(135deg, #0F4C81 0%, #1E293B 100%);
+    }
+    /* Selector de unidad (acceso Departamento CR · Servicio · Unidad) */
+    .sel-unidad { width: 100%; padding: 0.75rem; border: 1px solid var(--border); border-radius: 6px; font-size: 0.9rem; background: var(--white);
+      text-align: left; cursor: pointer; display: flex; justify-content: space-between; align-items: center; color: #94A3B8; font-family: inherit; }
+    .sel-unidad.ok { color: var(--text-main); }
+    .sel-unidad.abierto { border-color: var(--primary); box-shadow: 0 0 0 3px rgba(15,76,129,.15); }
+    .drop-unidad { position: absolute; left: 0; right: 0; top: calc(100% + 4px); background: #fff; border: 1px solid #CBD5E1; border-radius: 8px;
+      box-shadow: 0 14px 30px rgba(15,23,42,.25); z-index: 20; font-size: 13px; overflow: hidden; }
+    .drop-unidad input { width: 100%; border: none; border-bottom: 1px solid #E2E8F0; padding: 9px 10px; font-size: 13px; outline: none; }
+    .arbol-unidad { max-height: 300px; overflow-y: auto; }
+    .nu { padding: 6px 10px; display: flex; align-items: center; gap: 8px; cursor: pointer; }
+    .nu:hover { background: #F1F5F9; } .nu.sel { background: #E0ECF8; font-weight: 700; color: var(--primary); }
+    .nu i { width: 10px; height: 10px; border-radius: 2px; flex: none; border: 1px solid rgba(0,0,0,.2); }
+    .nu em { font-style: normal; margin-left: auto; color: #94A3B8; font-size: 11px; }
+    .nu .ar { color: #64748B; width: 14px; font-size: 10px; text-align: center; flex: none; }
+    .login-card, .modal-card {
+      background: var(--white); padding: 2.5rem; border-radius: 12px;
+      box-shadow: 0 10px 25px rgba(0,0,0,0.2); width: 100%; max-width: 400px;
+    }
+    .login-header { text-align: center; margin-bottom: 1.75rem; }
+    .login-header h2 { color: var(--primary); font-size: 1.5rem; font-weight: 700; margin: 0; }
+    .login-header p { color: var(--text-muted); font-size: 0.875rem; margin: 0.25rem 0 0; }
+    .campo { margin-bottom: 1.25rem; }
+    .campo label { display: block; font-size: 0.875rem; font-weight: 500; margin-bottom: 0.5rem; }
+    .campo input {
+      width: 100%; padding: 0.75rem; border: 1px solid var(--border);
+      border-radius: 6px; font-size: 0.9rem; background-color: var(--white);
+    }
+    .btn-login, .btn-login-secundario {
+      width: 100%; padding: 0.75rem; color: var(--white); border: none; border-radius: 6px;
+      font-weight: 600; cursor: pointer; display: flex; justify-content: center; align-items: center; gap: 8px;
+    }
+    .btn-login { background-color: var(--primary); }
+    .btn-login:hover { background-color: var(--primary-hover); }
+    .btn-login:disabled { opacity: .7; cursor: wait; }
+    .btn-login-secundario { background-color: #64748B; margin-top: 0.5rem; }
+    .btn-login-secundario:hover { background-color: #475569; }
+    .login-links { text-align: center; margin-top: 1rem; }
+    .login-links a { color: var(--primary); font-size: 0.85rem; text-decoration: none; cursor: pointer; }
+    .login-links a:hover { text-decoration: underline; }
+
+    .aviso { margin-top: 1rem; padding: 0.75rem; border-radius: 6px; font-size: 0.85rem; text-align: center; }
+    .aviso.ok  { background: var(--success-light); color: var(--success); border: 1px solid var(--success); }
+    .aviso.err { background: #FFEBEE; color: var(--danger); border: 1px solid var(--danger); }
+
+    .modal-overlay {
+      position: fixed; inset: 0; background: rgba(0,0,0,0.5);
+      display: flex; justify-content: center; align-items: center; z-index: 1000;
+    }
+
+    .spinner-mini {
+      width: 16px; height: 16px; border: 2px solid #fff; border-top-color: transparent;
+      border-radius: 50%; animation: girar .8s linear infinite; display: inline-block;
+    }
+    @keyframes girar { to { transform: rotate(360deg); } }
+
+    /* ---------- LAYOUT ---------- */
+    .bz-badge { position: absolute; top: 10px; right: 30px; background: #DC2626; color: #fff; font-size: 11px; font-weight: 800; border-radius: 999px; padding: 2px 8px; box-shadow: 0 0 0 3px #fff; }
+    .bz-mbadge { margin-left: auto; background: #DC2626; color: #fff; font-size: 10.5px; font-weight: 800; border-radius: 999px; padding: 1px 7px; }
+    .module-card.bz-alerta { border-color: #DC2626; }
+    .status-dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+    .status-green { background-color: #22C55E; box-shadow: 0 0 6px rgba(34,197,94,.6); }
+    .status-red { background-color: #EF4444; box-shadow: 0 0 6px rgba(239,68,68,.6); }
+
+    /* ---------- APP: barra superior con menú agrupado (reemplaza la barra lateral) ---------- */
+    .app-layout { display: flex; flex-direction: column; height: 100vh; width: 100vw; }
+    .main-wrapper { flex-grow: 1; display: flex; flex-direction: column; overflow: hidden; min-width: 0; min-height: 0; }
+    .content-area { padding: 1.25rem 1.6rem; overflow-y: auto; flex-grow: 1; background: #F3F6FA; }
+    /* barra superior: clase «tbar» (no «tb», que usan Planner y Programación externa) */
+    .tbar { background: linear-gradient(110deg, #005E83 0%, #0C6589 55%, #0F1D26 100%);   /* colores del módulo 16 */ color: #fff; height: 60px; display: flex; align-items: center;
+      padding: 0 18px; gap: 18px; position: relative; flex-shrink: 0; z-index: 900; box-shadow: 0 2px 14px rgba(7,21,40,.25); }
+    .tbar.mega-on { z-index: 2000; }
+    .tb-logo { white-space: nowrap; display: flex; align-items: center; gap: 10px; cursor: pointer; user-select: none; }
+    .tb-logo .m { width: 36px; height: 36px; border-radius: 10px; background: linear-gradient(135deg, #0EA5E9, #7A1F3D); display: flex; align-items: center; justify-content: center;
+      font-weight: 900; font-size: 15px; letter-spacing: -.5px; box-shadow: 0 0 0 2px rgba(255,255,255,.12); }
+    .tb-logo b { font-size: 15px; display: block; line-height: 1.1; }
+    .tb-logo small { font-size: 10.5px; color: #CFE6F2; }
+    /* los grupos se reparten (justificados) en todo el espacio hasta el buscador; si se agrega un grupo, se ajustan solos */
+    .tb-menu { display: flex; gap: 2px; height: 100%; min-width: 0; flex: 1 1 auto; }
+    .tb-mi { flex: 1 1 auto; justify-content: center; white-space: nowrap; display: flex; align-items: center; gap: 7px; padding: 0 13px; font-weight: 700; font-size: 13px; color: #E3F1F8; height: 100%;
+      border: none; border-bottom: 3px solid transparent; background: none; cursor: pointer; font-family: inherit; transition: background .15s, color .15s; }
+    .tb-mi:hover { color: #fff; background: rgba(255,255,255,.06); }
+    .tb-mi.on { color: #fff; border-bottom-color: #7DD3FC; background: rgba(255,255,255,.12); }
+    .tb-mi.abierto { color: #fff; background: rgba(255,255,255,.12); }
+    .tb-mi .ch { font-size: 9px; opacity: .7; }
+    .tb-mi .em { font-size: 15px; }
+    .tb-sp { display: none; }
+    .tb-srch { position: relative; }
+    .tb-srch input { background: rgba(255,255,255,.1); border: 1px solid rgba(255,255,255,.18); border-radius: 9px; padding: 7px 12px 7px 32px; color: #fff; width: 230px;
+      font-size: 12.5px; outline: none; font-family: inherit; transition: width .2s, background .2s; }
+    .tb-srch input::placeholder { color: #CFE6F2; }
+    .tb-srch input:focus { background: rgba(255,255,255,.18); width: 280px; }
+    .tb-srch .lupa { position: absolute; left: 10px; top: 50%; transform: translateY(-50%); font-size: 13px; opacity: .8; pointer-events: none; }
+    .tb-res { position: absolute; top: calc(100% + 8px); right: 0; width: 340px; background: #fff; color: #0F172A; border-radius: 12px; box-shadow: 0 20px 44px rgba(15,23,42,.3);
+      padding: 6px; max-height: 60vh; overflow: auto; }
+    .tb-res .it { display: flex; gap: 10px; padding: 8px 10px; border-radius: 9px; cursor: pointer; align-items: center; }
+    .tb-res .it:hover, .tb-res .it.sel { background: #F1F5F9; }
+    .tb-res .it small { display: block; color: #64748B; font-size: 11px; }
+    .tb-ic { width: 34px; height: 34px; border-radius: 9px; background: rgba(255,255,255,.08); display: flex; align-items: center; justify-content: center; position: relative;
+      font-size: 15px; border: none; color: #fff; cursor: pointer; flex-shrink: 0; }
+    .tb-ic:hover { background: rgba(255,255,255,.18); }
+    .tb-ic:disabled { opacity: .5; cursor: default; }
+    .tb-ic.dc-on { background: rgba(255,255,255,.24); box-shadow: inset 0 -3px 0 #0EA5E9; }
+    .tb-ic.girando span { display: inline-block; animation: tbGiro .9s linear infinite; }
+    @keyframes tbGiro { to { transform: rotate(360deg); } }
+    .tb-ic .bz-mbadge { position: absolute; top: -5px; right: -5px; margin: 0; font-size: 9.5px; padding: 1px 5px; box-shadow: 0 0 0 2px #0C6589; }
+    .tb-user { display: flex; align-items: center; gap: 9px; white-space: nowrap; }
+    .tb-av { width: 34px; height: 34px; border-radius: 50%; background: linear-gradient(135deg, #0EA5E9, #0369A1); display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: 13px; }
+    .tb-user b { display: block; font-size: 12.5px; max-width: 190px; overflow: hidden; text-overflow: ellipsis; }
+    .tb-user button { background: none; border: none; color: #CFE6F2; font-size: 10.5px; padding: 0; cursor: pointer; font-family: inherit; }
+    .tb-user button:hover { color: #fff; text-decoration: underline; }
+    /* mega menú */
+    .tb-mega { position: absolute; top: 60px; background: #fff; border-radius: 0 0 14px 14px; box-shadow: 0 24px 50px rgba(15,23,42,.28); padding: 16px; display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; color: #0F172A; width: min(880px, calc(100vw - 24px)); animation: tbBaja .14s ease-out; }
+    @keyframes tbBaja { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
+    .tb-mega h6 { grid-column: 1 / -1; font-size: 11px; text-transform: uppercase; letter-spacing: .6px; color: #7A1F3D; margin: 0 0 4px; font-weight: 800; }
+    .tb-mm { display: flex; gap: 10px; padding: 10px; border-radius: 10px; align-items: flex-start; cursor: pointer; border: 1px solid transparent; }
+    .tb-mm:hover { background: #F1F5F9; border-color: #E2E8F0; }
+    .tb-mm.on { background: #EFF6FF; border-color: #BFDBFE; }
+    .tb-mm .n { width: 34px; height: 34px; border-radius: 9px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+    .tb-mm .n svg { width: 18px; height: 18px; fill: currentColor; }
+    .tb-mm b { font-size: 13px; display: flex; align-items: center; gap: 4px; }
+    .tb-mm small { color: #64748B; font-size: 11.5px; line-height: 1.35; display: block; margin-top: 1px; }
+    .tb-mm .num { font-size: 10px; font-weight: 800; color: #94A3B8; margin-right: 2px; }
+    .tb-mm .st { width: 7px; height: 7px; border-radius: 50%; background: #22C55E; display: inline-block; margin-left: 2px; }
+    .tb-mm .st.off { background: #EF4444; }
+    .tb-mega .pie { grid-column: 1 / -1; border-top: 1px solid #E2E8F0; margin-top: 6px; padding-top: 10px; display: flex; gap: 6px 16px; flex-wrap: wrap; font-size: 11.5px; color: #64748B; }
+    .tb-mega .pie a { color: #0F4C81; font-weight: 700; cursor: pointer; text-decoration: none; }
+    .tb-mega .pie a:hover { text-decoration: underline; }
+    /* migas del módulo abierto */
+    .tb-miga { display: flex; align-items: center; gap: 8px; font-size: 12px; color: #64748B; margin: -4px 0 12px; }
+    .tb-miga a { color: #0F4C81; font-weight: 700; cursor: pointer; text-decoration: none; }
+    .tb-miga a:hover { text-decoration: underline; }
+    .tb-miga .g { font-size: 10px; font-weight: 800; padding: 2px 8px; border-radius: 10px; text-transform: uppercase; letter-spacing: .4px; }
+    .g-asis { background: #E0F2FE; color: #075985; } .g-dot { background: #EDE9FE; color: #5B21B6; } .g-rem { background: #DCFCE7; color: #166534; }
+    .g-her { background: #FEF3C7; color: #92400E; } .g-eq { background: #FCE7F3; color: #9D174D; }
+    .bz-mbadge { margin-left: auto; background: #DC2626; color: #fff; font-size: 10.5px; font-weight: 800; border-radius: 999px; padding: 1px 7px; }
+    @media (max-width: 1700px) { .tb-user b { display: none; } .tb-srch input { width: 190px; } .tb-srch input:focus { width: 240px; } .tb { gap: 14px; } .tb-mi { padding: 0 11px; } }
+    @media (max-width: 1500px) { .tb-logo small { display: none; } .tb-srch input { width: 140px; } .tb-srch input:focus { width: 200px; } .tb-mi { padding: 0 9px; gap: 5px; } .tbar { gap: 10px; } }
+    @media (max-width: 1260px) { .tb-mi .tx { display: none; } .tb-mi { padding: 0 11px; } .tb-mi .em { font-size: 17px; } }
+    @media (max-width: 760px) {
+      .tbar { gap: 8px; padding: 0 10px; } .tb-logo div:last-child, .tb-srch { display: none; } .tb-user > div:not(.tb-av) { display: none; }
+      .tb-menu { overflow-x: auto; } .tb-mi { padding: 0 9px; flex: 0 0 auto; } .content-area { padding: 1rem; }
+      .tb-mega { grid-template-columns: 1fr; left: 12px !important; }
+    }
+  </style>
+  <link rel="stylesheet" href="mobile.css?v=202612041246">
+  <script src="mobile.js?v=202612041246"></script>
+  <script src="instalar.js?v=202612041246"></script>
+</head>
+<body>
+  <!-- Control y Planificación Médica: solo el acceso «Departamento CR · Servicio · Unidad» -->
+  <div id="loginView" class="login-container">
+    <div class="login-card" id="cardUnidad">
+      <div class="login-header">
+        <h2>Departamento CR · Servicio · Unidad</h2>
+        <p id="unidadSub">Control y Planificación Médica · programación mensual de turnos</p>
+      </div>
+      <form id="loginUnidadForm" onsubmit="App.loginUnidad(event)">
+        <div class="campo" style="position:relative">
+          <label>Usuario (Departamento / CR / Servicio / Unidad)</label>
+          <button type="button" id="unidadSel" class="sel-unidad" onclick="App.abrirUnidades()"><span id="unidadSelTexto">Seleccione su unidad…</span><span>▾</span></button>
+          <div id="unidadDrop" class="drop-unidad hidden">
+            <input id="unidadBuscar" placeholder="🔍 Buscar por nombre o código…" oninput="App.filtrarUnidades(this.value)">
+            <div id="unidadArbol" class="arbol-unidad"></div>
+          </div>
+        </div>
+        <div class="campo">
+          <label for="unidadPassword">Contraseña</label>
+          <input type="password" id="unidadPassword" placeholder="••••" autocomplete="current-password" required>
+        </div>
+        <button type="submit" id="btnLoginUnidad" class="btn-login"><span id="btnLoginUnidadTexto">Iniciar Sesión</span></button>
+      </form>
+      <div class="login-links"><a onclick="App.ayudaClaveUnidad()">¿Desea cambiar su contraseña?</a></div>
+      <div id="loginUnidadAviso" class="aviso hidden"></div>
+    </div>
+  </div>
+
+  <!-- PORTAL DE UNIDADES · acceso "Departamento CR · Servicio · Unidad" (programación mensual de turnos) -->
+<style>
+  #portalView { position:fixed; inset:0; overflow:auto; background:#EEF2F6; z-index:50; font-size:12.5px; color:#1E293B; }
+  .pg-top { background:linear-gradient(120deg,#0B3B4F,#0F766E); color:#fff; padding:13px 24px; display:flex; justify-content:space-between; align-items:center; gap:14px; flex-wrap:wrap; }
+  .pg-top small { display:block; color:#B9E3DC; font-size:11.5px; }
+  .pg-top b { font-size:20px; }
+  .pg-top .tipo { background:rgba(255,255,255,.15); border-radius:6px; padding:2px 8px; font-size:11px; font-weight:700; margin-left:8px; vertical-align:3px; }
+  .pg-top .r { display:flex; gap:10px; align-items:center; font-size:12px; color:#CCFBF1; flex-wrap:wrap; }
+  .pg-top .x { border:1px solid rgba(255,255,255,.35); border-radius:6px; padding:6px 12px; color:#fff; font-weight:600; background:transparent; cursor:pointer; font-size:12px; }
+  .pg-wrap { padding:14px 20px 30px; }
+  .pg-bar { display:flex; align-items:center; gap:12px; margin-bottom:12px; flex-wrap:wrap; }
+  .pg-mes { display:flex; align-items:center; gap:8px; background:#fff; border:1px solid #E2E8F0; border-radius:10px; padding:6px 8px; }
+  .pg-mes button { width:28px; height:28px; border-radius:6px; background:#F1F5F9; border:none; font-weight:800; color:#475569; cursor:pointer; }
+  .pg-mes b { font-size:17px; min-width:160px; text-align:center; display:block; }
+  .pg-mes small { display:block; font-size:10px; color:#64748B; text-align:center; font-weight:700; letter-spacing:.5px; }
+  .pg-est { font-size:11.5px; font-weight:700; border-radius:12px; padding:4px 10px; }
+  .pg-est.Borrador { color:#92400E; background:#FEF3C7; } .pg-est.Programado { color:#166534; background:#DCFCE7; } .pg-est.Sin { color:#991B1B; background:#FEE2E2; }
+  .pg-est.sucio { color:#9A3412; background:#FFEDD5; }
+  .pg-acts { display:flex; gap:8px; margin-left:auto; flex-wrap:wrap; }
+  .pg-b { border-radius:8px; padding:8px 13px; font-weight:700; font-size:12.5px; border:1px solid #0F766E; color:#0F766E; background:#fff; cursor:pointer; }
+  .pg-b.f { background:#0F766E; color:#fff; } .pg-b.ok { background:#16A34A; border-color:#16A34A; color:#fff; } .pg-b.a { background:#F59E0B; border-color:#F59E0B; color:#1F1300; }
+  .pg-b:disabled { opacity:.45; cursor:not-allowed; }
+  .pg-nom { background:#fff; border:1px solid #E2E8F0; border-radius:12px; padding:10px 14px; margin-bottom:12px; display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  .pg-nom h4 { font-size:11px; color:#64748B; text-transform:uppercase; letter-spacing:.5px; margin:0 4px 0 0; }
+  .pg-chip { display:inline-flex; align-items:center; gap:6px; border:1px solid #E2E8F0; border-radius:20px; padding:3px 10px 3px 3px; font-size:12px; }
+  .pg-chip b { border-radius:14px; padding:3px 8px; font-size:11px; font-weight:800; min-width:34px; text-align:center; }
+  .pg-chip button { border:none; background:none; color:#94A3B8; cursor:pointer; font-size:12px; padding:0; }
+  .pg-nueva { margin-left:auto; display:flex; gap:6px; align-items:flex-end; background:#F8FAFC; border:1px dashed #94A3B8; border-radius:10px; padding:6px 8px; }
+  .pg-nueva label { font-size:10px; color:#64748B; font-weight:700; display:block; }
+  .pg-nueva input { border:1px solid #CBD5E1; border-radius:6px; padding:5px 8px; font-size:12px; }
+  .pg-aviso { background:#EFF6FF; border:1px solid #BFDBFE; color:#1E3A8A; border-radius:10px; padding:9px 14px; margin-bottom:10px; font-size:12.5px; }
+  .pg-panel { background:#fff; border:1px solid #E2E8F0; border-radius:12px; overflow:hidden; }
+  .pg-ph { display:flex; justify-content:space-between; align-items:center; padding:10px 14px; border-bottom:1px solid #EEF2F6; gap:10px; flex-wrap:wrap; }
+  .pg-ph h3 { font-size:14.5px; margin:0; } .pg-ph h3 small { color:#64748B; font-weight:500; font-size:12px; margin-left:6px; }
+  .pg-ph .leg { font-size:11px; color:#64748B; }
+  .pg-grid { overflow:auto; max-height:70vh; }
+  .pg-t { border-collapse:separate; border-spacing:0; font-size:12px; }
+  .pg-t th, .pg-t td { border-bottom:1px solid #EEF2F6; white-space:nowrap; }
+  .pg-t th { background:#F8FAFC; color:#475569; font-size:10.5px; text-transform:uppercase; padding:6px; position:sticky; top:0; z-index:2; }
+  .pg-t th.d { width:40px; text-align:center; padding:4px 0; text-transform:none; } .pg-t th.d b { display:block; font-size:12.5px; color:#1E293B; } .pg-t th.d span { font-size:9.5px; }
+  .pg-t .fs { background:#F1F5F9; } .pg-t th.fs b { color:#B91C1C; }
+  .pg-t .st { background:#fff; position:sticky; z-index:1; padding:5px 7px; } .pg-t th.st { z-index:3; background:#F8FAFC; }
+  .pg-t .s1 { left:0; min-width:84px; } .pg-t .s2 { left:84px; min-width:30px; } .pg-t .s3 { left:114px; min-width:240px; max-width:240px; overflow:hidden; text-overflow:ellipsis; }
+  .pg-t .s4 { left:354px; min-width:118px; } .pg-t .s5 { left:472px; min-width:56px; border-right:2px solid #CBD5E1; }
+  .pg-t td.c { text-align:center; padding:3px 2px; } .pg-t .nom { font-weight:600; font-size:11.5px; }
+  .pg-ley { font-size:10px; font-weight:800; padding:2px 6px; border-radius:9px; } .pg-l19 { background:#DBEAFE; color:#1D4ED8; } .pg-l15 { background:#EDE9FE; color:#6D28D9; } .pg-lmx { background:#CFFAFE; color:#0E7490; }
+  .pg-cel { width:36px; border:1px dashed #E2E8F0; border-radius:5px; padding:4px 0; font-weight:800; font-size:10.5px; background:#fff; color:#CBD5E1; cursor:pointer; font-family:inherit; }
+  .pg-cel.v { border-style:solid; border-color:transparent; }
+  .pg-cel:hover, .pg-cel.abierta { outline:2px solid #0F766E; outline-offset:-1px; }
+  #pgMenu { position:fixed; z-index:2000; background:#fff; border:1px solid #CBD5E1; border-radius:8px; box-shadow:0 12px 26px rgba(15,23,42,.22); font-size:12px; min-width:200px; padding:4px 0; max-height:320px; overflow:auto; }
+  #pgMenu div { padding:5px 10px; display:flex; gap:8px; align-items:center; cursor:pointer; }
+  #pgMenu div:hover, #pgMenu div.on { background:#F0FDFA; }
+  #pgMenu b { border-radius:4px; padding:2px 5px; font-size:10.5px; min-width:34px; text-align:center; }
+  #pgMenu .h { font-size:10px; color:#94A3B8; text-transform:uppercase; padding:4px 10px; cursor:default; } #pgMenu .h:hover { background:none; }
+  .pg-cod { display:inline-block; min-width:34px; border-radius:5px; padding:4px 0; font-weight:800; font-size:10.5px; }
+  .pg-t td.tt { font-weight:800; text-align:center; background:#F0FDFA; color:#0F766E; padding:0 10px; border-left:2px solid #CBD5E1; }
+  .pg-t td.ac { padding:0 6px; } .pg-t td.ac button { border:none; background:none; cursor:pointer; font-size:12px; color:#64748B; padding:2px; }
+  .pg-t tr.sub td, .pg-t tr.sub .st { background:#FAFAFA; } .pg-prog { color:#B45309; font-size:11px; }
+  .pg-t tr.manual td, .pg-t tr.manual .st { background:#FFFBEB; }
+  .pg-tag { font-size:9px; background:#F59E0B; color:#1F1300; border-radius:4px; padding:1px 5px; margin-left:5px; font-weight:800; }
+  .pg-t tfoot td { background:#0F172A; color:#fff; padding:5px 2px; position:sticky; bottom:0; } .pg-t tfoot .st { background:#0F172A; }
+  .pg-t td.f b { display:block; font-size:11px; } .pg-t td.f i { font-style:normal; font-size:10px; color:#94A3B8; } .pg-t td.f.fs { background:#1E293B; }
+  .pg-ok { color:#6EE7B7; } .pg-lo { color:#FCA5A5; }
+  .pg-add { padding:10px 14px; border-top:1px dashed #E2E8F0; display:grid; grid-template-columns:auto 110px 44px minmax(200px,1fr) 170px 80px auto; gap:7px; align-items:end; background:#FAFAFA; }
+  .pg-add label { font-size:10px; font-weight:700; color:#64748B; display:block; text-transform:uppercase; }
+  .pg-add input, .pg-add select { width:100%; border:1px solid #CBD5E1; border-radius:6px; padding:5px 7px; font-size:12.5px; background:#fff; }
+  .pg-add input[readonly] { background:#F1F5F9; }
+  .pg-add .tit { font-weight:800; color:#0F766E; align-self:center; white-space:nowrap; }
+  .pg-vacio { padding:34px; text-align:center; color:#64748B; }
+  .pg-t th.ob, .pg-t td.ob { min-width:220px; max-width:260px; text-align:left; padding:3px 6px; border-left:1px solid #E2E8F0; }
+  .pg-t td.ob { white-space:normal; font-size:11.5px; color:#334155; }
+  .pg-obs { width:100%; border:1px dashed #CBD5E1; border-radius:5px; padding:4px 6px; font:inherit; font-size:11.5px; background:#fff; }
+  .pg-obs:focus { outline:2px solid #0F766E; outline-offset:-1px; border-style:solid; }
+  .pg-b.rs { border-color:#7C3AED; color:#7C3AED; } .pg-b.rs:not(:disabled):hover { background:#F5F3FF; }
+  .pg-b.ed { background:#EA580C; border-color:#EA580C; color:#fff; }
+  .pg-rs label { display:block; font-weight:700; font-size:11px; color:#475569; margin:12px 0 4px; text-transform:uppercase; letter-spacing:.3px; text-align:left; }
+  .pg-rs select { width:100%; padding:7px; border:1px solid #CBD5E1; border-radius:7px; font:inherit; font-size:13px; }
+  .pg-rs .sem { display:grid; grid-template-columns:repeat(7,1fr); gap:4px; margin-top:6px; }
+  .pg-rs .sem span { text-align:center; border-radius:6px; padding:4px 0; font-size:11px; background:#F1F5F9; color:#94A3B8; } .pg-rs .sem span b { display:block; font-size:12px; }
+  .pg-rs .sem span.on { background:#EDE9FE; color:#5B21B6; font-weight:700; }
+  .pg-rs .op { display:flex; gap:8px; } .pg-rs .op label { flex:1; margin:0; text-transform:none; letter-spacing:0; font-weight:500; font-size:12.5px; color:#1E293B; border:1px solid #CBD5E1; border-radius:8px; padding:8px 10px; cursor:pointer; display:flex; gap:6px; align-items:center; }
+  .pg-rs .op label:has(input:checked) { border-color:#7C3AED; background:#F5F3FF; font-weight:700; } .pg-rs .op label.off { opacity:.45; cursor:not-allowed; }
+  .pg-maestro { display:flex; align-items:center; gap:10px; flex-wrap:wrap; background:#FDF2F8; border:1px solid #F9A8D4; border-left:5px solid #7A1F3D; border-radius:10px; padding:9px 14px; margin-bottom:12px; }
+  .pg-maestro b { color:#7A1F3D; font-size:13px; } .pg-maestro small { color:#6B7280; font-size:11.5px; flex-basis:100%; }
+  .pg-maestro select { min-width:280px; max-width:100%; padding:7px 9px; border:1px solid #F9A8D4; border-radius:8px; font:inherit; font-size:13px; background:#fff; }
+  .pg-maestro .nav { border:1px solid #F9A8D4; background:#fff; border-radius:6px; width:32px; height:32px; cursor:pointer; color:#7A1F3D; font-weight:800; }
+  .pg-rs p { font-size:12.5px; color:#64748B; text-align:left; margin:0 0 4px; }
+</style>
+
+<div id="portalView" class="hidden">
+  <div class="pg-top">
+    <div><small id="pgRuta"></small><b id="pgNombre"></b><span class="tipo" id="pgTipo"></span></div>
+    <div class="r"><span id="pgJefe"></span>
+      <button class="x" onclick="Portal.cambiarClave()">🔑 Cambiar clave</button><button class="x" onclick="App.logout()">Salir</button></div>
+  </div>
+  <div class="pg-wrap">
+    <div class="pg-maestro hidden" id="pgMaestro">
+      <b>👑 Perfil maestro UGLM · ver como</b>
+      <button class="nav" type="button" onclick="Portal.comoMover(-1)" title="Unidad anterior">◀</button>
+      <select id="pgComo" onchange="Portal.como(this.value)"><option value="">Cargando unidades…</option></select>
+      <button class="nav" type="button" onclick="Portal.comoMover(1)" title="Unidad siguiente">▶</button>
+      <small>Ve y usa el portal exactamente como la unidad elegida. Si guarda o envía una programación, queda registrado «editado por UGLM · perfil maestro».</small>
+    </div>
+    <div class="pg-bar">
+      <div class="pg-mes"><button onclick="Portal.mover(-1)" title="Mes anterior">◀</button><div><small>MES A PROGRAMAR</small><b id="pgMes"></b></div><button onclick="Portal.mover(1)" title="Mes siguiente">▶</button></div>
+      <span class="pg-est" id="pgEstado"></span>
+      <div class="pg-acts">
+        <button class="pg-b ed" id="pgEditar" onclick="Portal.editar()">✎ Editar</button>
+        <button class="pg-b" onclick="Portal.irAgregar()">＋ Agregar médico</button>
+        <button class="pg-b" onclick="Portal.copiarAnterior()">⧉ Copiar mes anterior</button>
+        <button class="pg-b rs" id="pgRepetir" onclick="Portal.repetir()" title="Copia los turnos de una semana a las demás semanas del mes">⟳ Repetir semana</button>
+        <button class="pg-b" id="pgPdf" onclick="Portal.exportarPdf()" title="Descarga la programación del mes tal como se ve en pantalla">📄 Exportar PDF</button>
+        <button class="pg-b f" id="pgGuardar" onclick="Portal.guardar(false)">💾 Guardar</button>
+        <button class="pg-b ok" id="pgEnviar" onclick="Portal.guardar(true)" title="Deja la programación del mes como lista (se ve en UGLM como Programado)">✅ Enviar programación</button>
+      </div>
+    </div>
+    <div class="pg-nom" id="pgNom"></div>
+    <div id="pgAviso"></div>
+    <div class="pg-panel" id="pgPanel"><div class="pg-vacio">Cargando…</div></div>
+  </div>
+</div>
+
+<script>
+  /** Tabla de programación (compartida por el portal y el módulo 13). */
+  window.ProgGrid = (function () {
+    const esc = function (v) { return UGLM.esc(v); };
+    const BASE = { N: ['#1E3A8A', '#DBEAFE'], LN: ['#6D28D9', '#EDE9FE'], L: ['#047857', '#D1FAE5'], LEX: ['#B45309', '#FEF3C7'], LNE: ['#BE123C', '#FFE4E6'], NEX: ['#0E7490', '#CFFAFE'] };
+    const EXTRA = [['#334155', '#E2E8F0'], ['#9D174D', '#FCE7F3'], ['#3F6212', '#ECFCCB'], ['#7C2D12', '#FFEDD5'], ['#155E75', '#E0F2FE'], ['#4C1D95', '#F3E8FF']];
+    const DIAS = ['D', 'L', 'M', 'M', 'J', 'V', 'S'];
+    function colores(nomen) {
+      const m = {}; let k = 0;
+      (nomen || []).forEach(function (x) { m[x.sigla] = BASE[x.sigla] || EXTRA[k++ % EXTRA.length]; });
+      return m;
+    }
+    function leyClase(ley) { const t = String(ley || '').replace(/\./g, ''); const a = /19664/.test(t), b = /15076/.test(t); return a && b ? 'pg-lmx' : b ? 'pg-l15' : 'pg-l19'; }
+    function rutFmt(r) { return Number(r) ? Number(r).toLocaleString('es-CL') : esc(r); }
+    function chips(nomen, borrar) {
+      const col = colores(nomen);
+      return nomen.map(function (x) {
+        const c = col[x.sigla];
+        return '<span class="pg-chip" title="' + esc(x.descripcion) + '"><b style="color:' + c[0] + ';background:' + c[1] + '">' + esc(x.sigla) + '</b>' + esc(x.descripcion) +
+          (borrar && !x.base ? '<button title="Eliminar" onclick="' + borrar + '(\'' + esc(x.sigla) + '\')">✕</button>' : '') + '</span>';
+      }).join('');
+    }
+    /**
+     * HTML de la tabla. d = { mes, dias, nomenclatura }, filas = [{ rut, dv, nombre, ley, horas, linea, origen, dias }]
+     * op = { editable, ns (nombre del objeto global para los eventos) }
+     */
+    function tabla(d, filas, op) {
+      op = op || {};
+      const col = colores(d.nomenclatura), a = +d.mes.slice(0, 4), m = +d.mes.slice(5, 7);
+      const fs = []; let head = '';
+      for (let i = 1; i <= d.dias; i++) {
+        const w = new Date(a, m - 1, i).getDay(); fs.push(w === 0 || w === 6);
+        head += '<th class="d' + (fs[i - 1] ? ' fs' : '') + '"><b>' + i + '</b><span>' + DIAS[w] + '</span></th>';
+      }
+      const noches = [], turnos = [];
+      for (let i = 0; i < d.dias; i++) { noches.push(0); turnos.push(0); }
+      let cuerpo = filas.map(function (f, i) {
+        let tot = 0, celdas = '';
+        for (let k = 0; k < d.dias; k++) {
+          const v = (f.dias || [])[k] || '', c = col[v];
+          if (v) { tot++; turnos[k]++; if (/N/.test(v)) noches[k]++; }
+          const estilo = c ? ' style="color:' + c[0] + ';background:' + c[1] + '"' : '';
+          celdas += '<td class="c' + (fs[k] ? ' fs' : '') + '">' + (op.editable
+            ? '<button type="button" class="pg-cel' + (v ? ' v' : '') + '"' + estilo + ' data-i="' + i + '" data-d="' + k + '" onclick="' + op.ns + '.abrir(this)">' + (v ? esc(v) : '·') + '</button>'
+            : (v ? '<span class="pg-cod"' + estilo + ' title="' + esc((d.nomenclatura.find(function (x) { return x.sigla === v; }) || {}).descripcion || '') + '">' + esc(v) + '</span>' : '<span class="pg-cod" style="color:#CBD5E1">·</span>')) + '</td>';
+        }
+        const sub = f.linea > 1;
+        return '<tr class="' + (sub ? 'sub' : '') + (f.origen === 'Manual' && !sub ? ' manual' : '') + '" data-i="' + i + '">' +
+          '<td class="st s1">' + (sub ? '' : rutFmt(f.rut)) + '</td><td class="st s2 c">' + (sub ? '' : esc(f.dv)) + '</td>' +
+          '<td class="st s3 nom" title="' + esc(f.nombre) + '">' + (sub ? '<span class="pg-prog">↳ Programación ' + f.linea + '</span>' : esc(f.nombre) + (f.origen === 'Manual' ? '<span class="pg-tag">AGREGADO</span>' : '')) + '</td>' +
+          '<td class="st s4">' + (sub ? '' : '<span class="pg-ley ' + leyClase(f.ley) + '">' + esc(String(f.ley || '').replace(/LEY\s*/gi, '')) + '</span>') + '</td>' +
+          '<td class="st s5 c">' + (sub ? '' : esc(f.horas)) + '</td>' + celdas + '<td class="tt" data-tt="' + i + '">' + tot + '</td>' +
+          (op.editable ? '<td class="ob"><input class="pg-obs" maxlength="500" placeholder="Observación…" value="' + esc(f.obs || '') + '" oninput="' + op.ns + '.obs(' + i + ', this.value)"></td>'
+            : '<td class="ob">' + esc(f.obs || '') + '</td>') +
+          (op.editable ? '<td class="ac">' + (sub ? '' : '<button title="Agregar línea de programación" onclick="' + op.ns + '.linea(' + i + ')">＋</button>') +
+            '<button title="Quitar fila" onclick="' + op.ns + '.quitar(' + i + ')">🗑</button></td>' : '') + '</tr>';
+      }).join('');
+      if (!filas.length) cuerpo = '<tr><td colspan="' + (d.dias + 8) + '" class="pg-vacio">Sin funcionarios en la programación.</td></tr>';
+      let pie = '';
+      for (let k = 0; k < d.dias; k++) pie += '<td class="c f' + (fs[k] ? ' fs' : '') + '" title="' + noches[k] + ' noche(s) · ' + turnos[k] + ' turno(s)"><b class="' + (noches[k] ? 'pg-ok' : 'pg-lo') + '">' + noches[k] + '</b><i>' + turnos[k] + '</i></td>';
+      return '<div class="pg-grid"><table class="pg-t"><thead><tr><th class="st s1">Rut</th><th class="st s2">Dv</th><th class="st s3">Nombre completo</th><th class="st s4">Ley</th><th class="st s5">Horas</th>' + head +
+        '<th>Total</th><th class="ob">Observaciones</th>' + (op.editable ? '<th></th>' : '') + '</tr></thead><tbody>' + cuerpo + '</tbody>' +
+        '<tfoot><tr><td class="st s1"></td><td class="st s2"></td><td class="st s3" style="font-weight:800">DOTACIÓN POR DÍA</td><td class="st s4"></td><td class="st s5"></td>' + pie + '<td></td><td class="ob"></td>' + (op.editable ? '<td></td>' : '') + '</tr></tfoot></table></div>';
+    }
+    /** Menú flotante para elegir la nomenclatura de una casilla. alElegir(sigla). */
+    function menu(boton, nomen, actual, alElegir) {
+      cerrarMenu();
+      const col = colores(nomen);
+      const m = document.createElement('div');
+      m.id = 'pgMenu';
+      m.innerHTML = '<div class="h">Día ' + (+boton.dataset.d + 1) + '</div><div data-s=""' + (!actual ? ' class="on"' : '') + '><b style="background:#F1F5F9;color:#64748B">—</b>Sin turno</div>' +
+        nomen.map(function (x) { const c = col[x.sigla]; return '<div data-s="' + esc(x.sigla) + '"' + (x.sigla === actual ? ' class="on"' : '') + '><b style="color:' + c[0] + ';background:' + c[1] + '">' + esc(x.sigla) + '</b>' + esc(x.descripcion) + '</div>'; }).join('');
+      document.body.appendChild(m);
+      const r = boton.getBoundingClientRect();
+      const alto = m.offsetHeight || 260;
+      m.style.left = Math.min(r.left, window.innerWidth - 220) + 'px';
+      m.style.top = (r.bottom + alto + 8 > window.innerHeight ? Math.max(8, r.top - alto - 4) : r.bottom + 4) + 'px';
+      boton.classList.add('abierta');
+      m.addEventListener('click', function (e) {
+        const it = e.target.closest('[data-s]');
+        if (!it) return;
+        cerrarMenu();
+        alElegir(it.getAttribute('data-s'));
+      });
+      setTimeout(function () { document.addEventListener('mousedown', fuera); document.addEventListener('keydown', tecla); }, 0);
+      function fuera(e) { if (!m.contains(e.target)) cerrarMenu(); }
+      function tecla(e) {
+        if (e.key === 'Escape') return cerrarMenu();
+        // atajo: escribir la sigla (ej. "N", "LN") elige la opción que coincide exactamente o la única que empieza así
+        menu._t = ((menu._t || '') + e.key.toUpperCase()).slice(-3);
+        clearTimeout(menu._r); menu._r = setTimeout(function () { menu._t = ''; }, 700);
+        const ok = nomen.filter(function (x) { return x.sigla.indexOf(menu._t) === 0; });
+        if (ok.length === 1 || (ok.length && ok[0].sigla === menu._t && !nomen.some(function (x) { return x.sigla !== menu._t && x.sigla.indexOf(menu._t) === 0; }))) { cerrarMenu(); alElegir(ok[0].sigla); }
+        else if (e.key === 'Delete' || e.key === 'Backspace') { cerrarMenu(); alElegir(''); }
+      }
+      menu._limpiar = function () { document.removeEventListener('mousedown', fuera); document.removeEventListener('keydown', tecla); boton.classList.remove('abierta'); };
+    }
+    function cerrarMenu() {
+      const m = document.getElementById('pgMenu');
+      if (m) m.remove();
+      if (menu._limpiar) { menu._limpiar(); menu._limpiar = null; }
+    }
+    function construirPdf(d, filas, mesNombre, colores) {
+      const { jsPDF } = window.jspdf;
+      const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'legal' });
+      const W = doc.internal.pageSize.getWidth(), H = doc.internal.pageSize.getHeight(), M = 10;
+      const DIAS = ['D', 'L', 'M', 'M', 'J', 'V', 'S'];
+      const a = +d.mes.slice(0, 4), m = +d.mes.slice(5, 7);
+      const hex = function (h) { h = h.replace('#', ''); return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)]; };
+      const fs = [], h1 = [], h2 = [];
+      for (let i = 1; i <= d.dias; i++) { const w = new Date(a, m - 1, i).getDay(); fs.push(w === 0 || w === 6); h1.push(String(i)); h2.push(DIAS[w]); }
+      // ---- encabezado
+      function cabecera() {
+        doc.setFillColor(11, 59, 79); doc.rect(0, 0, W, 22, 'F');
+        doc.setFillColor(15, 118, 110); doc.rect(0, 22, W, 1.2, 'F');
+        doc.setTextColor(185, 227, 220); doc.setFont('helvetica', 'bold'); doc.setFontSize(7.5);
+        doc.text('HOSPITAL SAN JUAN DE DIOS DE CURICÓ' + (d.unidad.ruta ? ' · ' + String(d.unidad.ruta).toUpperCase() : ''), M, 7);
+        doc.setTextColor(255, 255, 255); doc.setFontSize(14);
+        doc.text('Programación mensual de turnos · ' + mesNombre, M, 14);
+        doc.setFont('helvetica', 'normal'); doc.setFontSize(9);
+        doc.text(String(d.unidad.nombre) + '   ·   Cód. ' + d.unidad.codigo, M, 19.5);
+        doc.setFont('helvetica', 'bold'); doc.setFontSize(9);
+        doc.text('Estado: ' + d.estado, W - M, 12, { align: 'right' });
+        doc.setFont('helvetica', 'normal'); doc.setFontSize(7.5); doc.setTextColor(204, 251, 241);
+        doc.text((d.actualizado ? 'Última edición ' + d.actualizado + ' · ' : '') + 'Emitido ' + new Date().toLocaleString('es-CL'), W - M, 17.5, { align: 'right' });
+      }
+      cabecera();
+      // ---- nomenclatura
+      let x = M, y = 29;
+      doc.setTextColor(100, 116, 139); doc.setFont('helvetica', 'bold'); doc.setFontSize(7); doc.text('NOMENCLATURA', x, y + 1); x += 24;
+      (d.nomenclatura || []).forEach(function (n) {
+        const c = colores[n.sigla] || ['#334155', '#E2E8F0'];
+        doc.setFont('helvetica', 'normal'); doc.setFontSize(7.5);
+        const ancho = 10 + doc.getTextWidth(n.descripcion) + 5;
+        if (x + ancho > W - M) { x = M + 24; y += 5.5; }
+        doc.setFillColor.apply(doc, hex(c[1])); doc.roundedRect(x, y - 2.6, 9, 4.6, 1, 1, 'F');
+        doc.setTextColor.apply(doc, hex(c[0])); doc.setFont('helvetica', 'bold'); doc.setFontSize(7);
+        doc.text(n.sigla, x + 4.5, y + 0.6, { align: 'center' });
+        doc.setTextColor(51, 65, 85); doc.setFont('helvetica', 'normal'); doc.setFontSize(7.5); doc.text(n.descripcion, x + 10.5, y + 0.7);
+        x += ancho;
+      });
+      // ---- tabla
+      const noches = new Array(d.dias).fill(0), turnos = new Array(d.dias).fill(0);
+      const conObs = filas.some(function (f) { return String(f.obs || '').trim(); }), OBW = conObs ? 42 : 0;
+      const cuerpo = filas.map(function (f) {
+        const sub = f.linea > 1; let tot = 0;
+        const dias = [];
+        for (let k = 0; k < d.dias; k++) { const v = (f.dias || [])[k] || ''; if (v) { tot++; turnos[k]++; if (/N/.test(v)) noches[k]++; } dias.push(v); }
+        return [sub ? '' : (Number(f.rut) ? Number(f.rut).toLocaleString('es-CL') : f.rut), sub ? '' : f.dv,
+          sub ? '      » Programación ' + f.linea : f.nombre + (f.origen === 'Manual' ? '  (AGREGADO)' : ''),
+          sub ? '' : String(f.ley || '').replace(/LEY\s*/gi, ''), sub ? '' : f.horas].concat(dias, [tot], conObs ? [f.obs || ''] : []);
+      });
+      const pie = [{ content: 'DOTACIÓN POR DÍA  (noches / turnos)', colSpan: 5 }].concat(noches.map(function (n, k) { return n + '/' + turnos[k]; }), [''], conObs ? [''] : []);
+      const cab = [[{ content: 'Rut', rowSpan: 2 }, { content: 'Dv', rowSpan: 2 }, { content: 'Nombre completo', rowSpan: 2 }, { content: 'Ley', rowSpan: 2 }, { content: 'Horas', rowSpan: 2 }].concat(h1, [{ content: 'Total', rowSpan: 2 }], conObs ? [{ content: 'Observaciones', rowSpan: 2 }] : []), h2];
+      const cw = { 0: { cellWidth: 15 }, 1: { cellWidth: 6 }, 2: { cellWidth: 52 }, 3: { cellWidth: 19 }, 4: { cellWidth: 10 } };
+      const anchoDia = (W - 2 * M - 102 - 9 - OBW) / d.dias;
+      for (let k = 0; k < d.dias; k++) cw[5 + k] = { cellWidth: anchoDia, halign: 'center' };
+      cw[5 + d.dias] = { cellWidth: 9, halign: 'center', fontStyle: 'bold' };
+      if (conObs) cw[6 + d.dias] = { cellWidth: OBW, halign: 'left', overflow: 'linebreak', fontSize: 6.2 };
+      doc.autoTable({
+        head: cab, body: cuerpo, foot: [pie], startY: y + 5, margin: { left: M, right: M, top: 28, bottom: 24 },
+        theme: 'grid', showFoot: 'lastPage',
+        styles: { font: 'helvetica', fontSize: 6.8, cellPadding: { top: 1.3, bottom: 1.3, left: 1, right: 1 }, lineColor: [226, 232, 240], lineWidth: 0.15, textColor: [30, 41, 59], valign: 'middle', overflow: 'ellipsize' },
+        headStyles: { fillColor: [241, 245, 249], textColor: [71, 85, 105], fontStyle: 'bold', halign: 'center', fontSize: 6.8 },
+        footStyles: { fillColor: [15, 23, 42], textColor: [255, 255, 255], fontStyle: 'bold', halign: 'center', fontSize: 6 },
+        columnStyles: cw,
+        didParseCell: function (h) {
+          const c = h.column.index, k = c - 5, esDia = k >= 0 && k < d.dias;
+          if (h.section === 'head' && esDia && fs[k]) { h.cell.styles.textColor = [185, 28, 28]; h.cell.styles.fillColor = [254, 226, 226]; }
+          if (h.section === 'head' && c === 2) h.cell.styles.halign = 'left';
+          if (h.section === 'body') {
+            const f = filas[h.row.index];
+            if (f.linea > 1) { h.cell.styles.fillColor = [250, 250, 250]; if (c === 2) { h.cell.styles.textColor = [180, 83, 9]; h.cell.styles.fontStyle = 'italic'; } }
+            else if (f.origen === 'Manual') h.cell.styles.fillColor = [255, 251, 235];
+            if (c === 2 && !(f.linea > 1)) h.cell.styles.fontStyle = 'bold';
+            if (c === 1 || c === 4) h.cell.styles.halign = 'center';
+            if (esDia) {
+              const v = h.cell.raw, col = colores[v];
+              if (fs[k] && !v) h.cell.styles.fillColor = [241, 245, 249];
+              if (col) { h.cell.styles.fillColor = hex(col[1]); h.cell.styles.textColor = hex(col[0]); h.cell.styles.fontStyle = 'bold'; h.cell.styles.fontSize = v.length > 2 ? 5.6 : 6.8; }
+            }
+            if (c === 5 + d.dias) { h.cell.styles.fillColor = [240, 253, 250]; h.cell.styles.textColor = [15, 118, 110]; }
+          }
+          if (h.section === 'foot') { if (c === 2 || c === 0) h.cell.styles.halign = 'left'; if (esDia && !noches[k]) h.cell.styles.textColor = [252, 165, 165]; }
+        },
+        didDrawPage: function () { if (doc.internal.getNumberOfPages() > 1) cabecera(); }
+      });
+      // ---- firmas
+      let fy = doc.lastAutoTable.finalY + 16;
+      if (fy > H - 22) { doc.addPage(); cabecera(); fy = 50; }
+      doc.setDrawColor(100, 116, 139); doc.setLineWidth(0.3); doc.setTextColor(51, 65, 85);
+      [['Jefatura ' + d.unidad.nombre, ((d.jefatura || [])[0] || {}).nombre || ''], ['Recepción', 'Unidad de Gestión Ley Médica']].forEach(function (s, i) {
+        const cx = W / 2 + (i ? 70 : -70);
+        doc.line(cx - 40, fy, cx + 40, fy);
+        doc.setFont('helvetica', 'bold'); doc.setFontSize(8); doc.text(s[0], cx, fy + 4.5, { align: 'center' });
+        doc.setFont('helvetica', 'normal'); doc.setFontSize(7.5); doc.text(s[1], cx, fy + 8.5, { align: 'center' });
+      });
+      // ---- pie de página
+      const n = doc.internal.getNumberOfPages();
+      for (let p = 1; p <= n; p++) {
+        doc.setPage(p); doc.setFontSize(7); doc.setTextColor(100, 116, 139); doc.setFont('helvetica', 'normal');
+        doc.text('Rojo en encabezado = sábado/domingo · Pie: noches / turnos por día · rojo = día sin noche', M, H - 6);
+        doc.text('Página ' + p + ' de ' + n, W - M, H - 6, { align: 'right' });
+      }
+      return doc;
+    }
+
+    function cargarScript(src, global) {
+      if (window[global]) return Promise.resolve();
+      return new Promise(function (ok, mal) {
+        const sc = document.createElement('script'); sc.src = src;
+        sc.onload = ok; sc.onerror = function () { mal(new Error('No se pudo cargar la librería de PDF (sin conexión a cdn.jsdelivr.net).')); };
+        document.head.appendChild(sc);
+      });
+    }
+    /** PDF de la programación tal como se ve en pantalla (días, nomenclatura y dotación). */
+    function pdf(d, filas, mesNombre) {
+      return cargarScript('https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js', 'jspdf')
+        .then(function () { return window.jspdf.jsPDF.API.autoTable ? null : cargarScript('https://cdn.jsdelivr.net/npm/jspdf-autotable@3.8.2/dist/jspdf.plugin.autotable.min.js', '__autotable_no_global__'); })
+        .then(function () {
+          const doc = construirPdf(d, filas, mesNombre, colores(d.nomenclatura));
+          doc.save(('Programación ' + d.unidad.nombre + ' ' + d.unidad.codigo + ' - ' + mesNombre).replace(/[\\/:*?"<>|]+/g, ' ') + '.pdf');
+        });
+    }
+    /* ---------- Repetir semana ---------- */
+    const DSEM = ['Do', 'Lu', 'Ma', 'Mi', 'Ju', 'Vi', 'Sá'];
+    /** Semanas (lunes a domingo) del mes: [{ ini, fin }] con días 1..n. */
+    function semanas(mes, n) {
+      const a = +mes.slice(0, 4), m = +mes.slice(5, 7), out = [];
+      let ini = 1;
+      for (let dd = 1; dd <= n; dd++) { if (new Date(a, m - 1, dd).getDay() === 0 || dd === n) { out.push({ ini: ini, fin: dd }); ini = dd + 1; } }
+      return out;
+    }
+    /**
+     * Copia los turnos de la semana `sem` (índice de semanas()) a otras semanas, mismo día de la semana.
+     * op = { alcance: 'sig' | 'resto' | 'mes', modo: 'reemplazar' | 'vacios', filas: [índices] }. Devuelve casillas cambiadas.
+     */
+    function aplicarRepetir(d, filas, sem, op) {
+      const a = +d.mes.slice(0, 4), m = +d.mes.slice(5, 7), S = semanas(d.mes, d.dias), src = S[sem];
+      const wd = function (x) { return new Date(a, m - 1, x).getDay(); };
+      const origen = {}; for (let x = src.ini; x <= src.fin; x++) origen[wd(x)] = x;
+      const destino = [];
+      S.forEach(function (w, k) {
+        if (k === sem || (op.alcance === 'sig' && k !== sem + 1) || (op.alcance === 'resto' && k < sem)) return;
+        for (let x = w.ini; x <= w.fin; x++) if (origen[wd(x)]) destino.push([x, origen[wd(x)]]);
+      });
+      let n = 0;
+      op.filas.forEach(function (i) {
+        const f = filas[i]; if (!f) return;
+        f.dias = f.dias || []; while (f.dias.length < d.dias) f.dias.push('');
+        destino.forEach(function (p) {
+          const v = f.dias[p[1] - 1] || '', t = p[0] - 1;
+          if (op.modo === 'vacios' ? (!f.dias[t] && v) : (f.dias[t] || '') !== v) { f.dias[t] = v; n++; }
+        });
+      });
+      return n;
+    }
+    /** Cuadro «Repetir semana». filaSel = índice de la fila seleccionada (o -1). Resuelve con las casillas cambiadas (o null si se cancela). */
+    function repetir(d, filas, filaSel) {
+      if (!filas.length) { UGLM.aviso('No hay funcionarios en la programación.'); return Promise.resolve(null); }
+      const S = semanas(d.mes, d.dias), a = +d.mes.slice(0, 4), m = +d.mes.slice(5, 7);
+      const MES = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'][m - 1];
+      const DL = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'];
+      const p2 = function (x) { return ('0' + x).slice(-2); };
+      // por defecto: la primera semana completa que tenga turnos (o la primera completa)
+      const tiene = function (w) { return filas.some(function (f) { for (let x = w.ini; x <= w.fin; x++) if ((f.dias || [])[x - 1]) return true; return false; }); };
+      let def = S.findIndex(function (w) { return w.fin - w.ini === 6 && tiene(w); });
+      if (def < 0) def = S.findIndex(function (w) { return w.fin - w.ini === 6; });
+      if (def < 0) def = 0;
+      const sel = filas[filaSel];
+      const nomSel = sel ? sel.nombre + (sel.linea > 1 ? ' · Programación ' + sel.linea : '') + ' (' + String(sel.ley || '').replace(/LEY\s*/gi, 'Ley ') + ')' : '';
+      const opc = S.map(function (w, k) {
+        return '<option value="' + k + '"' + (k === def ? ' selected' : '') + '>' + DL[new Date(a, m - 1, w.ini).getDay()].replace(/^./, function (c) { return c.toUpperCase(); }) + ' ' + p2(w.ini) + ' al ' + DL[new Date(a, m - 1, w.fin).getDay()] + ' ' + p2(w.fin) + ' de ' + MES + ' (semana ' + (k + 1) + (w.fin - w.ini < 6 ? ', incompleta' : '') + ')</option>';
+      }).join('');
+      const html = '<div class="pg-rs"><p>Copia los turnos de una semana a las demás semanas del mes, respetando el día de la semana (lunes → lunes). Los cambios se aplican en la tabla y se guardan con «Guardar».</p>' +
+        '<label>Semana de origen</label><select id="pgRsSem" onchange="ProgGrid._rsPintar()">' + opc + '</select><div class="sem" id="pgRsDias"></div>' +
+        '<label>Repetir en</label><select id="pgRsAlc"><option value="resto">Las semanas siguientes hasta fin de mes</option><option value="mes">Todo el mes (también las semanas anteriores)</option><option value="sig">Solo la semana siguiente</option></select>' +
+        '<label>Funcionarios</label><div class="op"><label><input type="radio" name="pgRsF" value="todos" checked> <span>Todos (' + filas.length + ' líneas)</span></label>' +
+        '<label class="' + (sel ? '' : 'off') + '" title="' + (sel ? esc(nomSel) : 'Haga clic en una casilla de la fila para seleccionarla') + '"><input type="radio" name="pgRsF" value="sel"' + (sel ? '' : ' disabled') + '> <span>Solo ' + (sel ? esc(nomSel.length > 34 ? nomSel.slice(0, 33) + '…' : nomSel) : 'la fila seleccionada') + '</span></label></div>' +
+        '<label>Si el día ya tiene turno</label><div class="op"><label><input type="radio" name="pgRsM" value="reemplazar" checked> <span>Reemplazar (copia la semana tal cual)</span></label><label><input type="radio" name="pgRsM" value="vacios"> <span>Completar solo días vacíos</span></label></div></div>';
+      repetir._pintar = function () {
+        const w = S[+document.getElementById('pgRsSem').value], box = document.getElementById('pgRsDias'), on = {};
+        for (let x = w.ini; x <= w.fin; x++) on[new Date(a, m - 1, x).getDay()] = x;
+        box.innerHTML = [1, 2, 3, 4, 5, 6, 0].map(function (k) { return '<span class="' + (on[k] ? 'on' : '') + '"><b>' + (on[k] ? p2(on[k]) : '—') + '</b>' + DSEM[k] + '</span>'; }).join('');
+      };
+      return Swal.fire({ title: '⟳ Repetir semana', html: html, width: 600, showCancelButton: true, confirmButtonText: '⟳ Repetir', cancelButtonText: 'Cancelar', confirmButtonColor: '#7C3AED', focusConfirm: false,
+        didOpen: function () { repetir._pintar(); },
+        preConfirm: function () {
+          const q = function (n) { const x = document.querySelector('input[name="' + n + '"]:checked'); return x ? x.value : ''; };
+          return { sem: +document.getElementById('pgRsSem').value, alcance: document.getElementById('pgRsAlc').value, quien: q('pgRsF'), modo: q('pgRsM') };
+        }
+      }).then(function (r) {
+        if (!r.isConfirmed || !r.value) return null;
+        const v = r.value;
+        const idx = v.quien === 'sel' && sel ? [filaSel] : filas.map(function (f, i) { return i; });
+        const n = aplicarRepetir(d, filas, v.sem, { alcance: v.alcance, modo: v.modo, filas: idx });
+        UGLM.toast(n ? n + ' casilla(s) actualizadas. Revise y guarde.' : 'No hubo cambios: las semanas ya coinciden.');
+        return n;
+      });
+    }
+    return { tabla: tabla, chips: chips, colores: colores, menu: menu, cerrarMenu: cerrarMenu, pdf: pdf, repetir: repetir, semanas: semanas, aplicarRepetir: aplicarRepetir,
+      _rsPintar: function () { if (repetir._pintar) repetir._pintar(); } };
+  })();
+
+  /** Portal de la unidad conectada. */
+  window.Portal = (function () {
+    const $ = function (id) { return document.getElementById(id); };
+    const esc = function (v) { return UGLM.esc(v); };
+    const MESES = ['Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre'];
+    const st = { u: null, mes: '', d: null, filas: [], editando: false, sucio: false, precargada: false, como: '', unidades: [] };
+    /** Argumentos de cada acción: el usuario maestro indica la unidad que está viendo. */
+    function A(args) { return st.u && st.u.maestro ? Object.assign({ comoUnidad: st.como }, args) : args; }
+    function leerLS(k) { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } }
+    function guardarLS(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* sin almacenamiento */ } }
+
+    function nombreMes(m) { return MESES[+m.slice(5, 7) - 1] + ' ' + m.slice(0, 4); }
+    function dv(c) { let s = 0, m = 2; for (let i = c.length - 1; i >= 0; i--) { s += +c[i] * m; m = m === 7 ? 2 : m + 1; } const r = 11 - (s % 11); return r === 11 ? '0' : r === 10 ? 'K' : String(r); }
+
+    /** Entrada al portal tras el inicio de sesión de una unidad. */
+    function iniciar(usuario, debeCambiar) {
+      st.u = usuario;
+      const hoy = new Date();
+      // por defecto: el mes siguiente (es el que normalmente se programa)
+      const sig = new Date(hoy.getFullYear(), hoy.getMonth() + 1, 1);
+      st.mes = sig.getFullYear() + '-' + ('0' + (sig.getMonth() + 1)).slice(-2);
+      $('pgNombre').textContent = usuario.nombre;
+      $('pgMaestro').classList.toggle('hidden', !usuario.maestro);
+      if (usuario.maestro) iniciarMaestro(); else cargar();
+      if (debeCambiar) setTimeout(function () { cambiarClave(true); }, 300);
+    }
+    /* ------------ perfil maestro (UGLM): elegir la unidad que se ve ------------ */
+    function iniciarMaestro() {
+      $('pgRuta').textContent = 'Control y Planificación Médica'; $('pgNombre').textContent = 'UGLM · Perfil maestro'; $('pgTipo').textContent = 'MAESTRO'; $('pgJefe').textContent = '';
+      $('pgMes').textContent = nombreMes(st.mes);
+      $('pgPanel').innerHTML = '<div class="pg-vacio">Elija arriba la unidad que quiere ver.</div>';
+      UGLM.api('ext.nodos').then(function (nodos) {
+        const lista = (nodos || []).filter(function (n) { return n.tipo !== 'maestro'; });
+        const hijos = function (c) { return lista.filter(function (n) { return n.padre === c; }); };
+        const orden = [];
+        const rec = function (n, nivel) { orden.push({ n: n, nivel: nivel }); hijos(n.codigo).forEach(function (x) { rec(x, nivel + 1); }); };
+        lista.filter(function (n) { return !n.padre || !lista.some(function (x) { return x.codigo === n.padre; }); }).forEach(function (n) { rec(n, 0); });
+        st.unidades = orden.map(function (o) { return o.n.codigo; });
+        $('pgComo').innerHTML = '<option value="">— Elija una unidad (' + orden.length + ') —</option>' + orden.map(function (o) {
+          return '<option value="' + esc(o.n.codigo) + '">' + new Array(o.nivel + 1).join('\u00a0\u00a0\u00a0') + esc(o.n.nombre) + ' · ' + esc(o.n.codigo) + '</option>';
+        }).join('');
+        const ult = leerLS('uglm_pg_como');
+        if (ult && st.unidades.indexOf(ult) >= 0) como(ult);
+      }).catch(UGLM.error);
+    }
+    function como(codigo) {
+      const seguir = function () {
+        st.como = codigo; $('pgComo').value = codigo; guardarLS('uglm_pg_como', codigo);
+        if (codigo) cargar(); else $('pgPanel').innerHTML = '<div class="pg-vacio">Elija arriba la unidad que quiere ver.</div>';
+      };
+      if (!st.sucio) return seguir();
+      UGLM.confirmar('Hay cambios sin guardar en esta unidad. ¿Descartarlos y cambiar de unidad?').then(function (ok) { if (ok) seguir(); else $('pgComo').value = st.como; });
+    }
+    function comoMover(n) {
+      if (!st.unidades.length) return;
+      const i = st.unidades.indexOf(st.como);
+      como(st.unidades[Math.max(0, Math.min(st.unidades.length - 1, (i < 0 ? (n > 0 ? -1 : st.unidades.length) : i) + n))]);
+    }
+
+    function cargar() {
+      if (st.u && st.u.maestro && !st.como) { $('pgMes').textContent = nombreMes(st.mes); return Promise.resolve(); }
+      $('pgMes').textContent = nombreMes(st.mes);
+      $('pgPanel').innerHTML = '<div class="pg-vacio">Cargando ' + esc(nombreMes(st.mes)) + '…</div>';
+      return UGLM.api('ext.portal', A({ mes: st.mes })).then(aplicar).catch(UGLM.error);
+    }
+    function aplicar(d) {
+      st.d = d; st.sucio = false;
+      st.precargada = !d.filas.length && d.sugeridos.length > 0;
+      st.filas = ordenar((d.filas.length ? d.filas : d.sugeridos).map(function (f) { return Object.assign({}, f, { dias: (f.dias || []).slice() }); }));
+      // lo guardado queda en modo lectura: «✎ Editar» para modificarlo
+      st.editando = !d.filas.length; st.filaSel = -1;
+      $('pgRuta').textContent = d.unidad.ruta || 'Hospital de Curicó';
+      $('pgNombre').textContent = d.unidad.nombre;
+      $('pgTipo').textContent = ({ subdireccion: 'SUBDIRECCIÓN', cr: 'DEPARTAMENTO / CR', servicio: 'SERVICIO', unidad: 'UNIDAD' })[d.unidad.tipo] + ' · CÓD. ' + d.unidad.codigo;
+      $('pgJefe').textContent = d.jefatura.length ? '👤 ' + d.jefatura.map(function (j) { return (j.rol === 'JEFE' ? 'Jefatura' : j.rol.replace('SUB', 'Sub')) + ': ' + j.nombre; }).slice(0, 2).join(' · ') : '';
+      render();
+      if (d.mensaje) UGLM.toast(d.mensaje);
+    }
+    function render() {
+      const d = st.d;
+      const est = st.sucio ? 'sucio' : d.estado === 'Sin programar' ? 'Sin' : d.estado;
+      $('pgEstado').className = 'pg-est ' + est;
+      $('pgEstado').textContent = st.sucio ? '● Cambios sin guardar' : '● ' + d.estado + (d.actualizado ? ' · última edición ' + d.actualizado : '');
+      $('pgEditar').style.display = st.editando ? 'none' : '';
+      $('pgGuardar').disabled = !st.editando; $('pgEnviar').disabled = !st.editando || !st.filas.length; $('pgRepetir').disabled = !st.editando || !st.filas.length;
+      $('pgNom').innerHTML = '<h4>Nomenclatura</h4>' + ProgGrid.chips(d.nomenclatura, 'Portal.borrarSigla') +
+        '<div class="pg-nueva"><div><label>INICIALES *</label><input id="pgSigla" maxlength="3" style="width:70px;text-transform:uppercase" placeholder="máx. 3"></div>' +
+        '<div><label>DESCRIPCIÓN *</label><input id="pgDesc" style="width:200px" placeholder="Ej: Turno día corto" onkeydown="if(event.key===\'Enter\')Portal.crearSigla()"></div>' +
+        '<button class="pg-b a" onclick="Portal.crearSigla()">＋ Crear</button></div>';
+      $('pgAviso').innerHTML = st.precargada ? '<div class="pg-aviso">📋 Lista precargada con los <b>' + new Set(st.filas.map(function (f) { return f.rut; })).size + ' funcionarios</b> de la hoja Funcionarios con contrato vigente en esta unidad, ordenados por RUT y <b>con una fila por ley</b> (quien tiene 22/28 aparece en Ley 19.664 y en Ley 15.076, cada una con su programación). Programe los días y guarde para confirmarla; puede quitar o agregar médicos.</div>'
+        : !st.filas.length ? '<div class="pg-aviso">No hay funcionarios precargados para esta unidad. Use «Agregar médico» o «Copiar mes anterior».</div>' : '';
+      const filasUnicas = {};
+      st.filas.forEach(function (f) { filasUnicas[f.rut] = 1; });
+      $('pgPanel').innerHTML = '<div class="pg-ph"><h3>Programación de turnos · ' + esc(nombreMes(st.mes)) + ' <small>' + Object.keys(filasUnicas).length + ' funcionarios · ' + d.dias + ' días</small></h3>' +
+        '<span class="leg">Pie: <b>noches</b> / turnos por día · rojo = día sin noche' + (st.editando ? '' : ' · <b style="color:#EA580C">Programación ' + (d.estado === 'Programado' ? 'enviada' : 'guardada') + ': presione «✎ Editar» para modificarla</b>') + '</span></div>' +
+        ProgGrid.tabla(d, st.filas, { editable: st.editando, ns: 'Portal' }) + (st.editando ? formAgregar() : '');
+    }
+    function formAgregar() {
+      const nombres = {};
+      (st.d.nomina || []).forEach(function (f) { nombres[f.nombre] = 1; });
+      return '<div class="pg-add" id="pgAdd"><div class="tit">＋ Agregar médico no precargado</div>' +
+        '<div><label>RUT</label><input id="pgARut" placeholder="12345678" oninput="Portal.aRut()"></div>' +
+        '<div><label>DV</label><input id="pgADv" readonly></div>' +
+        '<div><label>Nombre completo</label><input id="pgANom" list="pgDlNom" onchange="Portal.aNombre()"><datalist id="pgDlNom">' +
+          Object.keys(nombres).sort().map(function (n) { return '<option value="' + esc(n) + '">'; }).join('') + '</datalist></div>' +
+        '<div><label>Ley</label><select id="pgALey"><option>LEY 19.664</option><option>LEY 15.076</option><option>LEY 19.664 / LEY 15.076</option></select></div>' +
+        '<div><label>Horas</label><input id="pgAHoras" placeholder="22/28"></div>' +
+        '<button class="pg-b f" onclick="Portal.agregar()">Agregar</button></div>';
+    }
+    function marcarSucio() { if (!st.sucio) { st.sucio = true; render(); } }
+    /** Observación de la fila (sin redibujar, para no perder el foco). */
+    function obs(i, v) {
+      if (!st.filas[i]) return;
+      st.filas[i].obs = v; st.filaSel = i;
+      if (!st.sucio) { st.sucio = true; $('pgEstado').className = 'pg-est sucio'; $('pgEstado').textContent = '● Cambios sin guardar'; }
+    }
+    function repetir() {
+      if (!st.editando) return UGLM.aviso('Presione «✎ Editar» para modificar la programación guardada.');
+      ProgGrid.repetir(st.d, st.filas, st.filaSel).then(function (n) { if (n) { st.sucio = true; render(); } });
+    }
+
+    /* ------------ edición de la tabla ------------ */
+    function abrir(btn) {
+      st.filaSel = +btn.dataset.i;
+      const f = st.filas[+btn.dataset.i];
+      ProgGrid.menu(btn, st.d.nomenclatura, (f.dias || [])[+btn.dataset.d] || '', function (sigla) { celda(btn, sigla); });
+    }
+    function celda(sel, valor) {
+      const i = +sel.dataset.i, k = +sel.dataset.d, f = st.filas[i];
+      while (f.dias.length < st.d.dias) f.dias.push('');
+      f.dias[k] = valor;
+      const c = ProgGrid.colores(st.d.nomenclatura)[valor];
+      sel.className = 'pg-cel' + (valor ? ' v' : '');
+      sel.textContent = valor || '·';
+      sel.style.color = c ? c[0] : ''; sel.style.background = c ? c[1] : '';
+      actualizarPie();
+      const tt = document.querySelector('#pgPanel td[data-tt="' + i + '"]');
+      if (tt) tt.textContent = f.dias.filter(function (x) { return x; }).length;
+      if (!st.sucio) { st.sucio = true; $('pgEstado').className = 'pg-est sucio'; $('pgEstado').textContent = '● Cambios sin guardar'; }
+    }
+    /** Cada médico tiene una fila por ley (19.664 / 15.076); sus líneas adicionales se cuentan por RUT y ley. */
+    function leyK(f) { const t = String(f.ley || '').replace(/\./g, ''); const a = /19664/.test(t), b = /15076/.test(t); return a && b ? 'MIXTA' : b ? '15076' : '19664'; }
+    function mismo(a, b) { return a.rut === b.rut && leyK(a) === leyK(b); }
+    /** Orden de la lista: por RUT; dentro del RUT, Ley 19.664 antes que 15.076 y luego sus líneas. */
+    function ordenar(filas) {
+      const rango = { '19664': 0, 'MIXTA': 1, '15076': 2 };
+      return filas.map(function (f, k) { return { f: f, k: k }; }).sort(function (x, y) {
+        return (Number(x.f.rut) - Number(y.f.rut)) || (rango[leyK(x.f)] - rango[leyK(y.f)]) || ((x.f.linea || 1) - (y.f.linea || 1)) || (x.k - y.k);
+      }).map(function (o) { return o.f; });
+    }
+    function linea(i) {
+      const f = st.filas[i];
+      let fin = i; while (fin + 1 < st.filas.length && mismo(st.filas[fin + 1], f) && st.filas[fin + 1].linea > 1) fin++;
+      const n = st.filas.filter(function (x) { return mismo(x, f); }).length + 1;
+      st.filas.splice(fin + 1, 0, { rut: f.rut, dv: f.dv, nombre: f.nombre, ley: f.ley, horas: f.horas, linea: n, origen: f.origen, dias: [] });
+      st.sucio = true; render();
+    }
+    function quitar(i) {
+      const f = st.filas[i];
+      const conLineas = f.linea === 1 ? st.filas.filter(function (x) { return mismo(x, f); }).length : 1;
+      UGLM.confirmar('¿Quitar ' + (f.linea > 1 ? 'la Programación ' + f.linea + ' de ' : '') + f.nombre + ' (' + String(f.ley || '').replace(/LEY\s*/gi, 'Ley ') + ')' + (conLineas > 1 ? ' (con sus ' + conLineas + ' líneas)' : '') + ' de la programación de este mes?').then(function (ok) {
+        if (!ok) return;
+        st.filas = f.linea > 1 ? st.filas.filter(function (x, k) { return k !== i; }) : st.filas.filter(function (x) { return !mismo(x, f); });
+        renumerar(); st.sucio = true; render();
+      });
+    }
+    function renumerar() {
+      const n = {};
+      st.filas.forEach(function (f) { const k = f.rut + '|' + leyK(f); n[k] = (n[k] || 0) + 1; f.linea = n[k]; });
+    }
+    function aRut() {
+      const r = $('pgARut').value.replace(/[^\dkK]/g, '');
+      const cuerpo = $('pgARut').value.indexOf('-') >= 0 ? r.slice(0, -1) : r;
+      $('pgADv').value = cuerpo.length >= 6 ? dv(cuerpo) : '';
+      const f = (st.d.nomina || []).find(function (x) { return x.rut === cuerpo; });
+      if (f) completar(f);
+    }
+    function aNombre() {
+      const n = $('pgANom').value.trim().toUpperCase();
+      const f = (st.d.nomina || []).find(function (x) { return x.nombre === n; });
+      if (f) completar(f);
+    }
+    function completar(f) {
+      $('pgARut').value = f.rut; $('pgADv').value = f.dv; $('pgANom').value = f.nombre; $('pgAHoras').value = f.horas;
+      const t = String(f.ley).replace(/\./g, '');
+      $('pgALey').value = /19664/.test(t) && /15076/.test(t) ? 'LEY 19.664 / LEY 15.076' : /15076/.test(t) ? 'LEY 15.076' : 'LEY 19.664';
+    }
+    function agregar() {
+      const rut = $('pgARut').value.replace(/\D/g, ''), nom = $('pgANom').value.trim().toUpperCase();
+      if (rut.length < 6 || !nom) return UGLM.aviso('Indique RUT y nombre del médico.');
+      const nuevo = { rut: rut, dv: $('pgADv').value, nombre: nom, ley: $('pgALey').value, horas: $('pgAHoras').value.trim(), linea: 1, origen: 'Manual', dias: [] };
+      // con las dos leyes se agrega una fila por ley (28 h = Ley 15.076; las demás horas = Ley 19.664)
+      let nuevos = [nuevo];
+      if (leyK(nuevo) === 'MIXTA') {
+        const h = nuevo.horas.split('/').map(function (t) { return t.replace(/\D/g, ''); }).filter(Boolean);
+        const h19 = h.filter(function (t) { return t !== '28'; }), h15 = h.filter(function (t) { return t === '28'; });
+        nuevos = [Object.assign({}, nuevo, { ley: 'LEY 19.664', horas: h19.join('/') || '22' }), Object.assign({}, nuevo, { ley: 'LEY 15.076', horas: h15.join('/') || '28', dias: [] })];
+      }
+      nuevos = nuevos.filter(function (x) { return !st.filas.some(function (f) { return mismo(f, x); }); });
+      if (!nuevos.length) return UGLM.aviso('Ese médico ya está en la programación con esa ley. Use ＋ en su fila para agregar otra línea.');
+      st.filas = ordenar(st.filas.concat(nuevos));
+      st.sucio = true; render();
+      UGLM.toast(nom + ' agregado. Programe sus días y guarde.');
+    }
+    function irAgregar() {
+      if (!st.editando) return UGLM.aviso('Presione «✎ Editar» para modificar la programación guardada.');
+      const el = $('pgARut'); if (el) { if (el.scrollIntoView) el.scrollIntoView({ behavior: 'smooth', block: 'center' }); el.focus(); }
+    }
+    function editar() { st.editando = true; render(); }
+
+    /* ------------ guardar ------------ */
+    /** PDF de la programación tal como se ve (incluye cambios aún no guardados, y lo indica). */
+    function exportarPdf() {
+      if (!st.d || !st.filas.length) return UGLM.toast('No hay programación para exportar.');
+      const d = Object.assign({}, st.d, { estado: st.d.estado + (st.sucio ? ' · con cambios sin guardar' : '') });
+      ProgGrid.pdf(d, st.filas, nombreMes(st.mes)).catch(UGLM.error);
+    }
+    function guardar(programado) {
+      if (!st.editando) return;
+      const enviar = function () {
+        UGLM.cargando(programado ? 'Enviando programación…' : 'Guardando…');
+        UGLM.api('ext.guardar', A({ mes: st.mes, filas: st.filas, programado: !!programado }))
+          .then(function (d) { UGLM.cerrarCargando(); aplicar(d); })
+          .catch(function (err) { UGLM.cerrarCargando(); UGLM.error(err); });
+      };
+      if (st.u && st.u.maestro) return UGLM.confirmar('Está ' + (programado ? 'enviando' : 'guardando') + ' la programación de ' + st.d.unidad.nombre + ' con el perfil maestro UGLM. Es la programación real de esa unidad y quedará registrado «editado por UGLM · perfil maestro». ¿Continuar?').then(function (ok) { if (ok) enviar(); });
+      if (!programado) return enviar();
+      const sinTurnos = st.filas.filter(function (f) { return f.linea === 1 && !st.filas.some(function (x) { return x.rut === f.rut && (x.dias || []).some(function (c) { return c; }); }); }).length;
+      UGLM.confirmar('¿Enviar la programación de ' + nombreMes(st.mes) + '?' + (sinTurnos ? ' Hay ' + sinTurnos + ' funcionario(s) sin ningún turno.' : '') + ' Podrá modificarla después con «Editar».').then(function (ok) { if (ok) enviar(); });
+    }
+    function mover(n) {
+      const a = +st.mes.slice(0, 4), m = +st.mes.slice(5, 7) - 1 + n;
+      const f = new Date(a, m, 1);
+      const seguir = function () { st.mes = f.getFullYear() + '-' + ('0' + (f.getMonth() + 1)).slice(-2); cargar(); };
+      if (!st.sucio) return seguir();
+      UGLM.confirmar('Hay cambios sin guardar. ¿Descartarlos?').then(function (ok) { if (ok) seguir(); });
+    }
+    function copiarAnterior() {
+      if (!st.editando) return UGLM.aviso('Presione «✎ Editar» para modificar la programación guardada.');
+      UGLM.api('ext.mesAnterior', A({ mes: st.mes })).then(function (r) {
+        return UGLM.confirmar('Se reemplazará la tabla por la programación de ' + nombreMes(r.mes) + ' (' + r.filas.length + ' líneas), con los mismos turnos por número de día. ¿Continuar?').then(function (ok) {
+          if (!ok) return;
+          st.filas = ordenar(r.filas.map(function (f) { return Object.assign({}, f, { dias: f.dias.slice(0, st.d.dias) }); }));
+          st.precargada = false; st.sucio = true; render();
+          UGLM.toast('Copiado desde ' + nombreMes(r.mes) + '. Revise y guarde.');
+        });
+      }).catch(UGLM.error);
+    }
+
+    /* ------------ nomenclatura ------------ */
+    function crearSigla() {
+      const sigla = $('pgSigla').value.trim().toUpperCase(), desc = $('pgDesc').value.trim();
+      if (!sigla || !desc) return UGLM.aviso('Las iniciales (máximo 3) y la descripción son obligatorias.');
+      UGLM.api('ext.crearNomenclatura', A({ sigla: sigla, descripcion: desc })).then(function (r) {
+        st.d.nomenclatura = r.nomenclatura; render(); UGLM.toast(r.mensaje);
+      }).catch(UGLM.error);
+    }
+    function borrarSigla(sigla) {
+      if (st.filas.some(function (f) { return (f.dias || []).indexOf(sigla) >= 0; })) return UGLM.aviso('La sigla ' + sigla + ' está usada en la tabla; quítela primero de los días.');
+      UGLM.confirmar('¿Eliminar la nomenclatura ' + sigla + '?').then(function (ok) {
+        if (ok) UGLM.api('ext.eliminarNomenclatura', A({ sigla: sigla })).then(function (r) { st.d.nomenclatura = r.nomenclatura; render(); UGLM.toast(r.mensaje); }).catch(UGLM.error);
+      });
+    }
+
+    /* ------------ clave ------------ */
+    function cambiarClave(obligatorio) {
+      Swal.fire({
+        title: obligatorio ? 'Defina la clave de la unidad' : 'Cambiar clave de la unidad',
+        html: (obligatorio ? '<p style="font-size:13px;color:#64748B;margin-bottom:8px">Está usando la clave provisoria. Defina una clave propia para <b>' + esc(st.u.nombre) + '</b> (mínimo 6 caracteres); la usará todo su equipo.</p>' : '') +
+          '<input id="pgClaveAct" type="password" class="swal2-input" placeholder="Clave actual"' + (obligatorio ? ' value="1234"' : '') + '>' +
+          '<input id="pgClaveNueva" type="password" class="swal2-input" placeholder="Nueva clave">' +
+          '<input id="pgClaveRep" type="password" class="swal2-input" placeholder="Repita la nueva clave">',
+        showCancelButton: !obligatorio, allowOutsideClick: !obligatorio, allowEscapeKey: !obligatorio,
+        confirmButtonText: 'Guardar clave', cancelButtonText: 'Cancelar', confirmButtonColor: '#0F766E',
+        preConfirm: function () {
+          const a = $('pgClaveAct').value, n = $('pgClaveNueva').value, r = $('pgClaveRep').value;
+          if (n !== r) { Swal.showValidationMessage('Las claves nuevas no coinciden.'); return false; }
+          return UGLM.api('ext.cambiarClave', { actual: a, nueva: n }).catch(function (e) { Swal.showValidationMessage(e.message); return false; });
+        }
+      }).then(function (r) { if (r.isConfirmed && r.value) UGLM.toast(r.value.mensaje); });
+    }
+
+    window.addEventListener('beforeunload', function (e) { if (st.sucio && !$('portalView').classList.contains('hidden')) { e.preventDefault(); e.returnValue = ''; } });
+    /** Recalcula la fila de dotación (noches / turnos por día). */
+    function actualizarPie() {
+      const celdas = document.querySelectorAll('#pgPanel tfoot td.f');
+      for (let k = 0; k < celdas.length; k++) {
+        let n = 0, t = 0;
+        st.filas.forEach(function (f) { const v = (f.dias || [])[k]; if (v) { t++; if (/N/.test(v)) n++; } });
+        celdas[k].innerHTML = '<b class="' + (n ? 'pg-ok' : 'pg-lo') + '">' + n + '</b><i>' + t + '</i>';
+        celdas[k].title = n + ' noche(s) · ' + t + ' turno(s)';
+      }
+    }
+    return { como: como, comoMover: comoMover, exportarPdf: exportarPdf, iniciar: iniciar, mover: mover, celda: celda, abrir: abrir, linea: linea, quitar: quitar, aRut: aRut, aNombre: aNombre, agregar: agregar, irAgregar: irAgregar,
+      editar: editar, guardar: guardar, obs: obs, repetir: repetir, copiarAnterior: copiarAnterior, crearSigla: crearSigla, borrarSigla: borrarSigla, cambiarClave: cambiarClave,
+      haySinGuardar: function () { return st.sucio; } };
+  })();
+</script>
+
+  <script>
+    /* App: inicio de sesión de unidades (Departamento CR · Servicio · Unidad, y perfil maestro UGLM) */
+    window.App = (function () {
+      const $ = function (id) { return document.getElementById(id); };
+      function mostrarAviso(id, tipo, texto) {
+        const el = $(id);
+        el.className = 'aviso ' + tipo;
+        el.textContent = texto;
+      }
+
+      function entrar(usuario, debeCambiar) {
+        UGLM.setUsuario(usuario);
+        $('loginView').classList.add('hidden');
+        $('portalView').classList.remove('hidden');
+        Portal.iniciar(usuario, debeCambiar);
+      }
+
+      /* Saludo por voz al iniciar sesión: "Buenos días, <nombre>" (síntesis de voz del navegador, en español).
+         Se prepara en el clic de "Iniciar Sesión" para que el navegador permita hablar. */
+      let vozLista = false;
+      function prepararSonido() {
+        try {
+          if (!('speechSynthesis' in window)) return;
+          window.speechSynthesis.getVoices();                          // carga las voces
+          if (!vozLista) {                                              // desbloquea el audio dentro del clic
+            const u = new SpeechSynthesisUtterance(' '); u.volume = 0; window.speechSynthesis.speak(u);
+            vozLista = true;
+          }
+        } catch (e) { /* sin voz */ }
+      }
+      function vozEspanol() {
+        const voces = window.speechSynthesis.getVoices().filter(function (v) { return /^es/i.test(v.lang); });
+        const pref = ['es-CL', 'es-419', 'es-US', 'es-MX', 'es-AR', 'es-ES'];
+        for (let k = 0; k < pref.length; k++) {
+          const v = voces.find(function (x) { return x.lang.replace('_', '-').toLowerCase() === pref[k].toLowerCase(); });
+          if (v) return v;
+        }
+        return voces[0] || null;
+      }
+      /** "JEAN PIERRE FUENTES" -> "Jean Pierre Fuentes" (se lee natural). */
+      function nombreHablado(n) {
+        return String(n || '').trim().toLowerCase().replace(/(^|[\s\-·])([a-záéíóúñü])/g, function (m, a, b) { return a + b.toUpperCase(); });
+      }
+      // Segundos nombres frecuentes: si el 2º nombre está aquí, el nombre de pila es compuesto ("Jean Pierre", "María José").
+      const SEGUNDOS_NOMBRES = ('pierre paul luc pablo carlos josé jose maría maria ignacio antonio andrés andres francisco luis miguel ' +
+        'manuel alberto eduardo enrique esteban felipe fernando gabriel ignacia isabel javier jesús jesus joaquín joaquin jorge ' +
+        'pedro rafael ramón ramon ricardo roberto tomás tomas vicente paz paula fernanda javiera francisca belén belen ' +
+        'cristina elena eugenia gloria inés ines josefina luisa margarita pilar rosa sofía sofia soledad teresa victoria ' +
+        'alejandro alejandra daniel daniela david cecilia constanza camila catalina valentina carolina andrea alfonso').split(' ');
+      /** Nombre de pila: "Jean Pierre Fuentes" -> "Jean Pierre"; "Ana Pérez Soto" -> "Ana"; 4 palabras -> las 2 primeras. */
+      function nombrePila(n) {
+        const p = nombreHablado(n).split(/\s+/).filter(Boolean);
+        if (p.length >= 4) return p.slice(0, 2).join(' ');
+        if (p.length === 3 && SEGUNDOS_NOMBRES.indexOf(p[1].toLowerCase()) !== -1) return p.slice(0, 2).join(' ');
+        return p[0] || '';
+      }
+      function sonidoBienvenida(usuario) {
+        try {
+          if (!('speechSynthesis' in window) || !usuario) return;
+          const h = new Date().getHours();
+          const saludo = h < 12 ? 'Buenos días' : h < 20 ? 'Buenas tardes' : 'Buenas noches';
+          const quien = usuario.tipo === 'unidad' ? 'equipo de ' + nombreHablado(usuario.nombre || 'la unidad')
+            : nombrePila(usuario.nombre || usuario.usuario || '');
+          const hablar = function () {
+            // "Buenas tardes, Jean Pierre. ¿Qué vamos a hacer hoy?"
+            const u = new SpeechSynthesisUtterance(saludo + (quien ? ', ' + quien : '') + '. ¿Qué vamos a hacer hoy?');
+            u.lang = 'es-CL'; u.rate = 1; u.pitch = 1; u.volume = 1;
+            const v = vozEspanol(); if (v) { u.voice = v; u.lang = v.lang; }
+            window.speechSynthesis.cancel();
+            window.speechSynthesis.speak(u);
+          };
+          // en algunos navegadores las voces llegan un instante después
+          if (window.speechSynthesis.getVoices().length) hablar();
+          else { let hecho = false; const una = function () { if (!hecho) { hecho = true; hablar(); } };
+            window.speechSynthesis.addEventListener('voiceschanged', una, { once: true }); setTimeout(una, 800); }
+        } catch (e) { /* sin voz: no afecta el ingreso */ }
+      }
+
+      function salirAlLogin(mensaje) {
+        UGLM.setToken('');
+        UGLM.setUsuario(null);
+        $('portalView').classList.add('hidden');
+        $('loginView').classList.remove('hidden');
+        if (mensaje) mostrarAviso('loginUnidadAviso', 'err', mensaje); else $('loginUnidadAviso').classList.add('hidden');
+      }
+
+      function logout() {
+        if (window.Portal && Portal.haySinGuardar() && !$('portalView').classList.contains('hidden') &&
+            !window.confirm('Hay cambios sin guardar en la programación. ¿Salir de todas formas?')) return;
+        const t = UGLM.token;
+        UGLM.api('auth.logout', { token: t }).catch(function () {});
+        salirAlLogin();
+      }
+
+      function sesionExpirada(mensaje) {
+        if (Swal.isVisible()) Swal.close();
+        salirAlLogin(mensaje || 'Su sesión expiró. Ingrese nuevamente.');
+      }
+
+      /* ---------- Acceso de unidades (Departamento CR · Servicio · Unidad) ---------- */
+      const COLOR_NODO = { subdireccion: '#10294A', cr: '#92D050', servicio: '#F0935C', unidad: '#FFC000', maestro: '#7A1F3D' };
+      const un = { nodos: [], abiertos: {}, sel: '' };
+      function cargarUnidades() {
+        UGLM.api('ext.nodos').then(function (n) {
+          un.nodos = n || [];
+          const raiz = un.nodos.find(function (x) { return !x.padre && x.tipo !== 'maestro'; });
+          if (raiz) un.abiertos[raiz.codigo] = true;
+          dibujarUnidades();
+        }).catch(function () {});
+      }
+      function hijosDe(c) { return un.nodos.filter(function (x) { return x.padre === c; }); }
+      function dibujarUnidades(filtro) {
+        const q = String(filtro || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+        const fila = function (n, nivel, conFlecha) {
+          const tiene = hijosDe(n.codigo).length > 0;
+          return '<div class="nu' + (n.codigo === un.sel ? ' sel' : '') + '" style="padding-left:' + (10 + nivel * 18) + 'px" onclick="App.elegirUnidad(\'' + n.codigo + '\')">' +
+            '<span class="ar" onclick="event.stopPropagation();App.abrirNodo(\'' + n.codigo + '\')">' + (conFlecha && tiene ? (un.abiertos[n.codigo] ? '▾' : '▸') : '') + '</span>' +
+            '<i style="background:' + COLOR_NODO[n.tipo] + '"></i>' + UGLM.esc(n.nombre) + '<em>' + n.codigo + '</em></div>';
+        };
+        let h = '';
+        if (q) {
+          un.nodos.filter(function (n) { return n.codigo.indexOf(q) === 0 || n.nombre.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').indexOf(q) >= 0; })
+            .forEach(function (n) { h += fila(n, 0, false); });
+          if (!h) h = '<div class="nu" style="color:#94A3B8;cursor:default">Sin resultados</div>';
+        } else {
+          const rec = function (n, nivel) { h += fila(n, nivel, true); if (un.abiertos[n.codigo]) hijosDe(n.codigo).forEach(function (x) { rec(x, nivel + 1); }); };
+          un.nodos.filter(function (n) { return !n.padre; }).forEach(function (n) { rec(n, 0); });
+        }
+        $('unidadArbol').innerHTML = h;
+      }
+      function abrirUnidades() {
+        const d = $('unidadDrop'), abrir = d.classList.contains('hidden');
+        d.classList.toggle('hidden', !abrir); $('unidadSel').classList.toggle('abierto', abrir);
+        if (abrir) { if (!un.nodos.length) cargarUnidades(); else dibujarUnidades($('unidadBuscar').value); setTimeout(function () { $('unidadBuscar').focus(); }, 30); }
+      }
+      function abrirNodo(c) { un.abiertos[c] = !un.abiertos[c]; dibujarUnidades(); }
+      function elegirUnidad(c) {
+        const n = un.nodos.find(function (x) { return x.codigo === c; });
+        if (!n) return;
+        un.sel = c;
+        $('unidadSelTexto').textContent = n.nombre + ' · ' + c;
+        $('unidadSel').classList.add('ok');
+        $('unidadDrop').classList.add('hidden'); $('unidadSel').classList.remove('abierto');
+        $('unidadBuscar').value = '';
+        $('unidadPassword').focus();
+      }
+      function filtrarUnidades(q) { dibujarUnidades(q); }
+      function loginUnidad(e) {
+        e.preventDefault();
+        if (!un.sel) return mostrarAviso('loginUnidadAviso', 'err', 'Seleccione su Departamento, CR, Servicio o Unidad.');
+        prepararSonido();
+        const btn = $('btnLoginUnidad');
+        btn.disabled = true; $('btnLoginUnidadTexto').textContent = 'Validando...';
+        $('loginUnidadAviso').classList.add('hidden');
+        UGLM.api('auth.loginUnidad', { codigo: un.sel, password: $('unidadPassword').value })
+          .then(function (r) { UGLM.setToken(r.token); $('unidadPassword').value = ''; sonidoBienvenida(r.usuario); entrar(r.usuario, r.debeCambiar); })
+          .catch(function (err) { mostrarAviso('loginUnidadAviso', 'err', err.message); })
+          .finally(function () { btn.disabled = false; $('btnLoginUnidadTexto').textContent = 'Iniciar Sesión'; });
+      }
+      function ayudaClaveUnidad() {
+        Swal.fire({ icon: 'info', title: 'Clave de la unidad', html: '<div style="text-align:left;font-size:14px">Ingrese con la clave de su unidad y use <b>«Cambiar clave»</b> arriba a la derecha del portal.<br><br>' +
+          'El primer ingreso es con la clave provisoria <b>1234</b> y se le pedirá definir una propia.<br><br>Si la olvidó, pida a la Unidad de Gestión Ley Médica que la restablezca.</div>' });
+      }
+      document.addEventListener('mousedown', function (e) {
+        const d = $('unidadDrop');
+        if (d && !d.classList.contains('hidden') && !e.target.closest('#unidadDrop') && !e.target.closest('#unidadSel')) { d.classList.add('hidden'); $('unidadSel').classList.remove('abierto'); }
+      });
+
+      document.addEventListener('DOMContentLoaded', function () {
+        cargarUnidades();
+        if (UGLM.token) UGLM.api('auth.sesion').then(entrar).catch(function () { UGLM.setToken(''); });
+      });
+
+      return {
+        logout: logout, sesionExpirada: sesionExpirada, nombrePila: nombrePila,
+        loginUnidad: loginUnidad, abrirUnidades: abrirUnidades, abrirNodo: abrirNodo, elegirUnidad: elegirUnidad, filtrarUnidades: filtrarUnidades, ayudaClaveUnidad: ayudaClaveUnidad
+      };
+    })();
+  </script>
+  <script>if ('serviceWorker' in navigator) window.addEventListener('load', function () { navigator.serviceWorker.register('sw.js').catch(function () {}); });</script>
+</body>
+</html>
